@@ -378,12 +378,20 @@ export function WebCustomVideoPlayer({
     }
   };
 
-  // Web keyboard shortcuts (Space, Arrows, F, M) — attached once!
+  // Web keyboard shortcuts (Space, Arrows, F, M) and fullscreen sync — attached once!
   useEffect(() => {
     if (typeof globalThis.window === 'undefined') return;
     const listener = (ev: KeyboardEvent) => keyHandlerRef.current(ev);
+    const onFsChange = () => {
+      const doc = globalThis.document as unknown as { fullscreenElement?: unknown };
+      setIsFullscreen(Boolean(doc?.fullscreenElement));
+    };
     globalThis.window.addEventListener('keydown', listener);
-    return () => globalThis.window.removeEventListener('keydown', listener);
+    globalThis.document?.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      globalThis.window.removeEventListener('keydown', listener);
+      globalThis.document?.removeEventListener('fullscreenchange', onFsChange);
+    };
   }, []);
 
   useEffect(() => {

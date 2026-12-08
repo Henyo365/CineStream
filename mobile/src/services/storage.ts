@@ -12,8 +12,30 @@ const CUSTOM_SOURCES_KEY = '@youanime/custom_sources';
 const ACCESS_PIN_KEY = '@youanime/access_pin';
 const RECENT_SEARCHES_KEY = '@youanime/recent_searches';
 
+export function getDesktopEmbeddedBackendUrl(): string | null {
+  if (Platform.OS !== 'web' || typeof globalThis.window === 'undefined') return null;
+  const w = globalThis.window as unknown as {
+    __CINESTREAM_LOCAL_BACKEND__?: unknown;
+  };
+  if (typeof w.__CINESTREAM_LOCAL_BACKEND__ === 'string') {
+    const trimmed = w.__CINESTREAM_LOCAL_BACKEND__.trim().replace(/\/+$/, '');
+    if (trimmed) return trimmed;
+  }
+  return null;
+}
+
+export function isDesktopApp(): boolean {
+  if (Platform.OS !== 'web' || typeof globalThis.window === 'undefined') return false;
+  const w = globalThis.window as unknown as {
+    __CINESTREAM_DESKTOP__?: unknown;
+  };
+  return Boolean(w.__CINESTREAM_DESKTOP__ || getDesktopEmbeddedBackendUrl());
+}
+
 function resolveDefaultBackendUrl(): string {
   if (Platform.OS === 'web') {
+    const desktopUrl = getDesktopEmbeddedBackendUrl();
+    if (desktopUrl) return desktopUrl;
     if (typeof globalThis.window !== 'undefined') {
       const { protocol, hostname, port, origin } = globalThis.window.location;
       if (hostname === 'localhost' || hostname === '127.0.0.1') {
@@ -39,7 +61,14 @@ export interface WatchProgress {
 }
 
 export async function loadBackendUrl(): Promise<string> {
+  const desktopUrl = getDesktopEmbeddedBackendUrl();
   const saved = await AsyncStorage.getItem(BACKEND_URL_KEY);
+  if (desktopUrl) {
+    // In Desktop mode, always follow the live embedded engine port unless user set a remote server
+    if (!saved || /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(saved)) {
+      return desktopUrl;
+    }
+  }
   return saved || DEFAULT_BACKEND_URL;
 }
 

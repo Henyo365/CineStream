@@ -1,0 +1,24 @@
+[package]
+name = "cinestream-desktop"
+version = "2.2.1"
+description = "CineStream Desktop — Streaming de anime, películas y manga sin anuncios"
+authors = ["CineStream"]
+edition = "2021"
+
+[lib]
+name = "cinestream_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+cinestream-engine = { path = "../../rust-engine" }
+url = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -11,7 +11,7 @@ import {
   View,
 } from 'react-native';
 import { checkBackendHealth, type BackendHealthResult } from '../services/api';
-import { DEFAULT_BACKEND_URL } from '../services/storage';
+import { DEFAULT_BACKEND_URL, getDesktopEmbeddedBackendUrl } from '../services/storage';
 import { verifyVaultCode } from '../sources';
 
 interface SettingsModalProps {
@@ -127,24 +127,40 @@ export function SettingsModal({
           </View>
 
           <Text style={styles.help}>
-            Ingresa la URL de tu servidor en Railway (ej. https://cinestream.up.railway.app) o tu
-            IP local (ej. http://192.168.1.50:3001).
+            {getDesktopEmbeddedBackendUrl()
+              ? 'Usando el motor local integrado en tu PC (JKAnime y descargas funcionan directo con tu conexión). También puedes cambiarlo si prefieres un servidor externo.'
+              : 'Ingresa la URL de tu servidor en Railway (ej. https://cinestream.up.railway.app) o tu IP local (ej. http://192.168.1.50:3001).'}
           </Text>
 
           <View style={styles.inputGroup}>
             <View style={styles.labelRow}>
               <Text style={styles.label}>URL del servidor</Text>
               <View style={{ flexDirection: 'row', gap: 12 }}>
-                {Platform.OS === 'web' && url !== 'http://localhost:3001' && (
-                  <TouchableOpacity
-                    onPress={() => {
-                      setUrl('http://localhost:3001');
-                      setHealth(null);
-                    }}
-                  >
-                    <Text style={styles.resetLink}>Motor PC (localhost)</Text>
-                  </TouchableOpacity>
-                )}
+                {(() => {
+                  const desktopUrl = getDesktopEmbeddedBackendUrl();
+                  if (desktopUrl) {
+                    return url !== desktopUrl ? (
+                      <TouchableOpacity
+                        onPress={() => {
+                          setUrl(desktopUrl);
+                          setHealth(null);
+                        }}
+                      >
+                        <Text style={styles.resetLink}>Motor integrado (PC)</Text>
+                      </TouchableOpacity>
+                    ) : null;
+                  }
+                  return Platform.OS === 'web' && url !== 'http://localhost:3001' ? (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setUrl('http://localhost:3001');
+                        setHealth(null);
+                      }}
+                    >
+                      <Text style={styles.resetLink}>Motor PC (localhost)</Text>
+                    </TouchableOpacity>
+                  ) : null;
+                })()}
                 {url !== DEFAULT_BACKEND_URL && (
                   <TouchableOpacity
                     onPress={() => {

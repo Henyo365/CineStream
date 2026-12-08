@@ -7,6 +7,8 @@
   },
   "scripts": {
     "build": "cargo build --release --manifest-path rust-engine/Cargo.toml && EXPO_NO_TELEMETRY=1 pnpm --filter youanime-mobile exec expo export --platform web --output-dir ../backend/public",
+    "build:web": "EXPO_NO_TELEMETRY=1 pnpm --filter youanime-mobile exec expo export --platform web --output-dir ../backend/public",
+    "build:desktop": "pnpm run build:web && pnpm dlx @tauri-apps/cli@2 build --config desktop/src-tauri/tauri.conf.json",
     "start": "cargo run --release --manifest-path rust-engine/Cargo.toml",
     "dev:backend": "cargo run --manifest-path rust-engine/Cargo.toml",
     "dev:backend-node": "pnpm --filter youanime-backend dev",

@@ -566,6 +566,11 @@ pub async fn start_download_job_handler(
         );
 
         let mut cmd = Command::new("ffmpeg");
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args([
             "-y",
             "-hide_banner",

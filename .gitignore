@@ -2,7 +2,10 @@ node_modules/
 dist/
 backend/public/
 rust-engine/target/
+desktop/src-tauri/target/
 .expo/
 .DS_Store
 *.log
 *.apk
+*.exe
+*.msi
