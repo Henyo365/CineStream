@@ -474,6 +474,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             group: None,
             source: None,
             score: None,
+            year: None,
+            kind: None,
+            rating: None,
         });
     }
 

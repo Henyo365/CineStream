@@ -1,6 +1,6 @@
 [package]
 name = "cinestream-desktop"
-version = "2.2.1"
+version = "2.3.0"
 description = "CineStream Desktop — Streaming de anime, películas y manga sin anuncios"
 authors = ["CineStream"]
 edition = "2021"

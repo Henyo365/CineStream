@@ -81,6 +81,8 @@ struct JkDirItem {
     url: Option<String>,
     estado: Option<String>,
     tipo: Option<String>,
+    #[serde(alias = "fecha")]
+    year: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -402,6 +404,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                         group: None,
                         source: Some("JKAnime".to_string()),
                         score: None,
+                        year: year.clone(),
+                        kind: Some("Episodio".to_string()),
+                        rating: None,
                     });
                 }
             }
@@ -416,6 +421,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                     group: None,
                     source: Some("JKAnime".to_string()),
                     score: None,
+                    year: year.clone(),
+                    kind: Some("Episodio".to_string()),
+                    rating: None,
                 });
             }
         } else if !slug.is_empty() {
@@ -429,6 +437,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group: None,
                 source: Some("JKAnime".to_string()),
                 score: None,
+                year: year.clone(),
+                kind: Some("Episodio".to_string()),
+                rating: None,
             });
         }
 
@@ -471,6 +482,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group: None,
                 source: Some("JKAnime".to_string()),
                 score: None,
+                year: None,
+                kind: Some("Anime".to_string()),
+                rating: None,
             });
         }
 
@@ -528,6 +542,14 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                     Some(t) if !t.is_empty() => t,
                     _ => continue,
                 };
+                let kind_val = item.tipo.clone().filter(|s| !s.is_empty());
+                let year_val = item.year.and_then(|v| match v {
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    serde_json::Value::String(s) => {
+                        year_re().captures(&s).and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+                    }
+                    _ => None,
+                });
                 let subtitle = match (item.tipo, item.estado) {
                     (Some(tp), Some(st)) if !tp.is_empty() && !st.is_empty() => {
                         Some(format!("{tp} • {st}"))
@@ -545,6 +567,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                     group: None,
                     source: Some("JKAnime".to_string()),
                     score: None,
+                    year: year_val,
+                    kind: kind_val,
+                    rating: None,
                 });
             }
         }
@@ -611,6 +636,13 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                     group,
                     source: Some("JKAnime".to_string()),
                     score: None,
+                    year: None,
+                    kind: Some(match pane_selector {
+                        "#donghuas" => "Donghua".to_string(),
+                        "#ovas" => "OVA".to_string(),
+                        _ => "Anime".to_string(),
+                    }),
+                    rating: None,
                 });
             }
         }
@@ -682,6 +714,149 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             group: None,
             source: Some("JKAnime".to_string()),
             score: None,
+            year: None,
+            kind: badges.first().cloned(),
+            rating: None,
+        });
+    }
+
+    // 3d. Weekly Airing Schedule (/horario — .box.semana grouped by weekday!)
+    let h2_sel = sel("h2");
+    let boxx_sel = sel(".boxx");
+    let shadow_title_sel = sel("a.shadowTitle, h3, h5");
+    let tipo_sel = sel("[data-tipo]");
+
+    for day_box in doc.select(&sel(".box.semana")) {
+        let day_label = day_box
+            .select(&h2_sel)
+            .next()
+            .map(|h| normalize_whitespace(&h.text().collect::<String>()))
+            .filter(|s| !s.is_empty());
+
+        for card in day_box.select(&boxx_sel) {
+            let a = match card.select(&item_link_sel).next() {
+                Some(el) => el,
+                None => continue,
+            };
+            let href = match resolve_url(a.value().attr("href"), url) {
+                Some(h) if h != url.as_str() => h,
+                _ => continue,
+            };
+            let parsed = match Url::parse(&href) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if !can_handle(&parsed) || is_reserved_jk_path(parsed.path()) {
+                continue;
+            }
+            if !seen_pages.insert(href.clone()) {
+                continue;
+            }
+            let img = card.select(&img_sel).next();
+            let thumb = img.and_then(|im| {
+                resolve_url(
+                    im.value()
+                        .attr("data-src")
+                        .or_else(|| im.value().attr("src")),
+                    url,
+                )
+            });
+            let title = img
+                .and_then(|im| im.value().attr("title").or_else(|| im.value().attr("alt")))
+                .map(normalize_whitespace)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    card.select(&shadow_title_sel)
+                        .next()
+                        .map(|el| normalize_whitespace(&el.text().collect::<String>()))
+                        .filter(|s| !s.is_empty())
+                });
+            let title = match title {
+                Some(t) => t,
+                None => continue,
+            };
+            let tipo = card
+                .select(&tipo_sel)
+                .next()
+                .and_then(|el| el.value().attr("data-tipo"))
+                .map(normalize_whitespace)
+                .filter(|s| !s.is_empty());
+
+            pages.push(PageLink {
+                id: make_media_id(&href),
+                url: href,
+                title,
+                subtitle: tipo.clone().or_else(|| Some("En emisión".to_string())),
+                thumbnail: thumb,
+                group: day_label.clone(),
+                source: Some("JKAnime".to_string()),
+                score: None,
+                year: None,
+                kind: tipo,
+                rating: None,
+            });
+        }
+    }
+
+    // 3e. Top Ranking page (/top — .toplist .card)
+    let card_title_top_sel = sel(".card-title, h5, h4, .title");
+    let mut top_rank: usize = 0;
+    for top_el in doc.select(&sel(".toplist .card, .toplist")) {
+        let a = match top_el.select(&item_link_sel).next() {
+            Some(el) => el,
+            None => continue,
+        };
+        let href = match resolve_url(a.value().attr("href"), url) {
+            Some(h) if h != url.as_str() => h,
+            _ => continue,
+        };
+        let parsed = match Url::parse(&href) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if !can_handle(&parsed) || is_reserved_jk_path(parsed.path()) {
+            continue;
+        }
+        if !seen_pages.insert(href.clone()) {
+            continue;
+        }
+        let img = top_el.select(&img_sel).next();
+        let thumb = img.and_then(|im| {
+            resolve_url(
+                im.value()
+                    .attr("data-src")
+                    .or_else(|| im.value().attr("src")),
+                url,
+            )
+        });
+        let title = img
+            .and_then(|im| im.value().attr("alt").or_else(|| im.value().attr("title")))
+            .map(normalize_whitespace)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                top_el
+                    .select(&card_title_top_sel)
+                    .next()
+                    .map(|el| normalize_whitespace(&el.text().collect::<String>()))
+                    .filter(|s| !s.is_empty())
+            });
+        let title = match title {
+            Some(t) => t,
+            None => continue,
+        };
+        top_rank += 1;
+        pages.push(PageLink {
+            id: make_media_id(&href),
+            url: href,
+            title,
+            subtitle: Some(format!("#{top_rank} Top")),
+            thumbnail: thumb,
+            group: None,
+            source: Some("JKAnime".to_string()),
+            score: None,
+            year: None,
+            kind: Some("Anime".to_string()),
+            rating: None,
         });
     }
 

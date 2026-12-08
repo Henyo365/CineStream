@@ -38,6 +38,27 @@ fn backdrop_re() -> &'static Regex {
     })
 }
 
+fn infer_hackstore_kind(href: &str) -> Option<String> {
+    let lower = href.to_lowercase();
+    if lower.contains("/peliculas/") {
+        Some("Película".to_string())
+    } else if lower.contains("/series/") || lower.contains("/episodio/") {
+        Some("Serie".to_string())
+    } else if lower.contains("/animes/") {
+        Some("Anime".to_string())
+    } else {
+        None
+    }
+}
+
+fn infer_year_from_text(title: &str, href: &str) -> Option<String> {
+    static CARD_YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = CARD_YEAR_RE.get_or_init(|| Regex::new(r"\b((?:19|20)\d{2})\b").unwrap());
+    re.captures(title)
+        .or_else(|| re.captures(href))
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+}
+
 pub fn extract(url: &Url, html: &str) -> ExtractionResult {
     let mut base = generic::extract(url, html);
     let doc = Html::parse_document(html);
@@ -221,6 +242,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             group: None,
             source: Some("Hackstore".to_string()),
             score: None,
+            year: year.clone(),
+            kind: Some("Episodio".to_string()),
+            rating: None,
         });
     }
 
@@ -259,25 +283,30 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
         if title.len() < 2 {
             continue;
         }
+        let rel_kind = infer_hackstore_kind(&href);
+        let rel_year = infer_year_from_text(&title, &href);
         related.push(PageLink {
             id: make_media_id(&href),
             url: href,
             title,
-            subtitle: None,
+            subtitle: rel_year.clone(),
             thumbnail: thumb,
             group: None,
             source: Some("Hackstore".to_string()),
             score: None,
+            year: rel_year,
+            kind: rel_kind,
+            rating: None,
         });
     }
 
-    // 4. Catalog cards (.poster / .poster-pad) — skip items already inside .yarpp-related on detail pages
+    // 4. Catalog cards (.movie-thumbnail / .movie-back / .poster) — skip items already inside .yarpp-related on detail pages
     let link_sel = sel("a[href]");
     let title_sel = sel(".movie-title2, .movie-title, .title, h2, h3");
     let qual_sel = sel(".calidad, .quality, .year");
 
     if videos.is_empty() && pages.is_empty() {
-        for poster in doc.select(&sel(".poster, .poster-pad")) {
+        for poster in doc.select(&sel(".movie-thumbnail, .movie-back, .poster")) {
             let a = match poster.select(&link_sel).next() {
                 Some(a) => a,
                 None => continue,
@@ -301,12 +330,18 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             });
 
             let parent = poster.parent().and_then(scraper::ElementRef::wrap);
-            let title = parent
-                .and_then(|p| {
-                    p.select(&title_sel)
-                        .next()
-                        .map(|t| normalize_whitespace(&t.text().collect::<String>()))
-                        .filter(|s| !s.is_empty())
+            let title = poster
+                .select(&title_sel)
+                .next()
+                .map(|t| normalize_whitespace(&t.text().collect::<String>()))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    parent.and_then(|p| {
+                        p.select(&title_sel)
+                            .next()
+                            .map(|t| normalize_whitespace(&t.text().collect::<String>()))
+                            .filter(|s| !s.is_empty())
+                    })
                 })
                 .or_else(|| {
                     img.and_then(|im| im.value().attr("alt"))
@@ -318,6 +353,14 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                         .attr("title")
                         .map(normalize_whitespace)
                         .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    // Fallback: readable title from URL slug (/peliculas/street-fighter-2026/)
+                    Url::parse(&href).ok().and_then(|u| {
+                        let slug = u.path().trim_matches('/').rsplit('/').next()?;
+                        let clean = slug.replace('-', " ").trim().to_string();
+                        if clean.len() >= 2 { Some(clean) } else { None }
+                    })
                 });
 
             let title = match title {
@@ -332,15 +375,31 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                     .filter(|s| !s.is_empty())
             });
 
+            let card_kind = infer_hackstore_kind(&href);
+            let card_year = infer_year_from_text(&title, &href);
+            let final_sub = match (quality, &card_kind, &card_year) {
+                (Some(q), Some(k), _) if !q.to_lowercase().contains(&k.to_lowercase()) => {
+                    Some(format!("{k} • {q}"))
+                }
+                (Some(q), _, _) => Some(q),
+                (None, Some(k), Some(y)) => Some(format!("{k} • {y}")),
+                (None, Some(k), None) => Some(k.clone()),
+                (None, None, Some(y)) => Some(y.clone()),
+                _ => None,
+            };
+
             pages.push(PageLink {
                 id: make_media_id(&href),
                 url: href,
                 title,
-                subtitle: quality,
+                subtitle: final_sub,
                 thumbnail: thumb,
                 group: None,
                 source: Some("Hackstore".to_string()),
                 score: None,
+                year: card_year,
+                kind: card_kind,
+                rating: None,
             });
         }
 
@@ -374,15 +433,20 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                         url,
                     )
                 });
+                let card_kind = infer_hackstore_kind(&href);
+                let card_year = infer_year_from_text(&title, &href);
                 pages.push(PageLink {
                     id: make_media_id(&href),
                     url: href,
                     title,
-                    subtitle: None,
+                    subtitle: card_kind.clone().or_else(|| card_year.clone()),
                     thumbnail: thumb,
                     group: None,
                     source: Some("Hackstore".to_string()),
                     score: None,
+                    year: card_year,
+                    kind: card_kind,
+                    rating: None,
                 });
             }
         }

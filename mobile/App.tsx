@@ -25,11 +25,15 @@ import {
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { MangaReaderView } from './src/components/MangaReaderView';
 import { MediaViewerModal } from './src/components/MediaViewerModal';
+import { countActiveFilters, SearchFilterPanel } from './src/components/SearchFilterPanel';
 import { ServerPickerModal } from './src/components/ServerPickerModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import {
+  browseCatalogWithFilters,
   buildProxyUrl,
+  checkBackendHealth,
   extractMediaFromUrl,
+  fetchFilterSchema,
   globalSearchMedia,
   resolveVideoBatch,
   type ResolvedVideoResponse,
@@ -41,10 +45,12 @@ import {
   clearHistory,
   clearRecentSearches,
   DEFAULT_BACKEND_URL,
+  getDesktopEmbeddedBackendUrl,
   loadAccessPin,
   loadBackendUrl,
   loadCustomSources,
   loadFavorites,
+  loadGridDensity,
   loadHistory,
   loadPlaybackProgress,
   loadRecentSearches,
@@ -56,11 +62,13 @@ import {
   saveBackendUrl,
   saveCustomSources,
   saveFavoritesList,
+  saveGridDensity,
   savePlaybackProgress,
   toggleEpisodeWatched,
   toggleFavorite,
   type WatchProgress,
 } from './src/services/storage';
+import { injectWebPolishStyles } from './src/utils/webStyles';
 import {
   deleteDownloadedAnime,
   deleteDownloadedEpisode,
@@ -78,11 +86,14 @@ import {
 } from './src/sources';
 import type {
   ActiveDownloadState,
+  CatalogFilterValues,
   DownloadedEpisode,
   ExtractionResult,
+  GridDensity,
   HistoryEntry,
   MediaItem,
   PageLink,
+  SourceFilterSchema,
 } from './src/types';
 
 type BottomTab = 'home' | 'servers' | 'downloads' | 'favorites' | 'history';
@@ -138,9 +149,18 @@ function formatRemainingTime(position: number, duration: number): string {
 function MainScreen() {
   const { width: windowWidth } = useWindowDimensions();
   const isWide = windowWidth >= 900;
-  const gridColumns = windowWidth >= 1080 ? 6 : windowWidth >= 680 ? 4 : 3;
+  const isWebDesktopBar = Platform.OS === 'web' && isWide;
+
+  const [gridDensity, setGridDensity] = useState<GridDensity>('normal');
+  const gridColumns = useMemo(() => {
+    if (windowWidth < 680) return gridDensity === 'compact' ? 4 : gridDensity === 'large' ? 2 : 3;
+    if (windowWidth < 1080) return gridDensity === 'compact' ? 5 : gridDensity === 'large' ? 3 : 4;
+    return gridDensity === 'compact' ? 7 : gridDensity === 'large' ? 4 : 6;
+  }, [windowWidth, gridDensity]);
 
   const [backendUrl, setBackendUrl] = useState(DEFAULT_BACKEND_URL);
+  const [backendStatus, setBackendStatus] = useState<'checking' | 'ok' | 'error'>('checking');
+  const [backendVersion, setBackendVersion] = useState<string | null>(null);
   const [accessPin, setAccessPin] = useState('');
   const [activeSource, setActiveSource] = useState<FixedSource>(FIXED_SOURCES[0]);
   const [bottomTab, setBottomTab] = useState<BottomTab>('home');
@@ -149,10 +169,23 @@ function MainScreen() {
   const [searchInput, setSearchInput] = useState('');
   const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const [searchSourceFilter, setSearchSourceFilter] = useState<SearchSourceFilter>('all');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [filterSchema, setFilterSchema] = useState<SourceFilterSchema | null>(null);
+  const [filterSchemaLoading, setFilterSchemaLoading] = useState(false);
+  const [catalogFilters, setCatalogFilters] = useState<CatalogFilterValues>({});
+  const [spotlightIdx, setSpotlightIdx] = useState(0);
+  const [shortcutsVisible, setShortcutsVisible] = useState(false);
+  const [showScrollTop, setShowScrollTop] = useState(false);
+  const [savedTypeFilter, setSavedTypeFilter] = useState<'all' | 'video' | 'manga'>('all');
   const [vaultUnlocked, setVaultUnlocked] = useState(false);
   const vaultSource = useMemo(() => buildVaultSource(), []);
   const [genresOpen, setGenresOpen] = useState(false);
   const [customUrlInput, setCustomUrlInput] = useState('');
+
+  const searchInputRef = useRef<React.ComponentRef<typeof TextInput> | null>(null);
+  const catalogFlatListRef = useRef<FlatList<PageLink> | null>(null);
+  const catalogScrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const filterSchemaCacheRef = useRef<Record<string, SourceFilterSchema>>({});
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -246,6 +279,7 @@ function MainScreen() {
   };
 
   useEffect(() => {
+    injectWebPolishStyles();
     void (async () => {
       const [
         savedUrl,
@@ -256,6 +290,7 @@ function MainScreen() {
         savedCustom,
         savedSearches,
         savedDownloads,
+        savedDensity,
       ] = await Promise.all([
         loadBackendUrl(),
         loadAccessPin(),
@@ -265,6 +300,7 @@ function MainScreen() {
         loadCustomSources(),
         loadRecentSearches(),
         loadDownloadedEpisodes(),
+        loadGridDensity(),
       ]);
       setBackendUrl(savedUrl);
       setAccessPin(savedPin);
@@ -274,6 +310,11 @@ function MainScreen() {
       setCustomSources(savedCustom);
       setRecentSearches(savedSearches);
       setDownloads(savedDownloads);
+      setGridDensity(savedDensity);
+      void checkBackendHealth(savedUrl, savedPin).then((h) => {
+        setBackendStatus(h.ok ? 'ok' : 'error');
+        setBackendVersion(h.version ?? null);
+      });
       const cwList = await refreshContinueWatching();
       await loadUrl(FIXED_SOURCES[0].url, {
         backendOverride: savedUrl,
@@ -283,6 +324,132 @@ function MainScreen() {
       void backfillMissingThumbnails(savedFavs, cwList, savedUrl, savedPin);
     })();
   }, []);
+
+  // Load native filter schema from Rust backend whenever active source or global search mode changes
+  const activeFilterSourceKey: SearchSourceFilter = useMemo(() => {
+    if (result?.adapter === 'global-search') return searchSourceFilter;
+    const id = activeSource.id;
+    if (
+      id === 'animeflv' ||
+      id === 'jkanime' ||
+      id === 'hackstore' ||
+      id === 'leercapitulo' ||
+      id === 'ext_comic'
+    ) {
+      return id;
+    }
+    return 'all';
+  }, [result?.adapter, searchSourceFilter, activeSource.id]);
+
+  useEffect(() => {
+    const cacheKey = `${backendUrl}::${activeFilterSourceKey}`;
+    const cached = filterSchemaCacheRef.current[cacheKey];
+    if (cached) {
+      setFilterSchema(cached);
+      return;
+    }
+    let cancelled = false;
+    setFilterSchemaLoading(true);
+    void fetchFilterSchema(backendUrl, activeFilterSourceKey, accessPin)
+      .then((schema) => {
+        if (!cancelled && schema) {
+          filterSchemaCacheRef.current[cacheKey] = schema;
+          setFilterSchema(schema);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFilterSchemaLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [backendUrl, activeFilterSourceKey, accessPin]);
+
+  const activeFilterCount = useMemo(() => countActiveFilters(catalogFilters), [catalogFilters]);
+
+  const handleCycleGridDensity = () => {
+    const order: GridDensity[] = ['compact', 'normal', 'large'];
+    const next = order[(order.indexOf(gridDensity) + 1) % order.length];
+    setGridDensity(next);
+    void saveGridDensity(next);
+  };
+
+  const handleReloadLibraryFromBackup = async () => {
+    const [savedFavs, savedWatched, savedCustom] = await Promise.all([
+      loadFavorites(),
+      loadWatchedEpisodes(),
+      loadCustomSources(),
+    ]);
+    setFavorites(savedFavs);
+    setWatchedUrls(savedWatched);
+    setCustomSources(savedCustom);
+    await refreshContinueWatching();
+  };
+
+  const handleApplyCatalogFilters = async (
+    nextFilters?: CatalogFilterValues,
+    sourceOverride?: SearchSourceFilter,
+  ) => {
+    const filtersToUse = nextFilters ?? catalogFilters;
+    const targetSrc = sourceOverride ?? activeFilterSourceKey;
+    const reqId = ++requestIdRef.current;
+    Keyboard.dismiss();
+    setLoading(true);
+    setError(null);
+    setEpisodeFilter('');
+    setShowScrollTop(false);
+    try {
+      const data = await browseCatalogWithFilters(backendUrl, {
+        source: targetSrc,
+        query: searchInput.trim() || undefined,
+        filters: filtersToUse,
+        pin: accessPin,
+      });
+      if (reqId !== requestIdRef.current) return;
+      setResult(data);
+      setSpotlightIdx(0);
+      setBottomTab('home');
+    } catch (err) {
+      if (reqId !== requestIdRef.current) return;
+      setError(err instanceof Error ? err.message : 'Error aplicando filtros');
+    } finally {
+      if (reqId === requestIdRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  const handleFilterChange = (key: keyof CatalogFilterValues, value: string | undefined) => {
+    const next: CatalogFilterValues = { ...catalogFilters };
+    if (!value) {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+    setCatalogFilters(next);
+    // If removing an active badge while drawer is closed, re-run immediately for snappy UX
+    if (!filtersOpen) {
+      if (countActiveFilters(next) === 0 && !searchInput.trim() && result?.adapter !== 'global-search') {
+        void loadUrl(activeSource.url, { silentHistory: true });
+      } else {
+        void handleApplyCatalogFilters(next);
+      }
+    }
+  };
+
+  const handleClearAllFilters = () => {
+    setCatalogFilters({});
+    if (result?.adapter === 'global-search' && searchInput.trim()) {
+      void handleGlobalSearch(searchInput, searchSourceFilter, {});
+    } else {
+      void loadUrl(activeSource.url, { silentHistory: true });
+    }
+  };
+
+  const handleScrollToTop = () => {
+    catalogFlatListRef.current?.scrollToOffset({ offset: 0, animated: true });
+    catalogScrollRef.current?.scrollTo({ y: 0, animated: true });
+  };
 
   const backfillMissingThumbnails = async (
     favList: HistoryEntry[],
@@ -346,7 +513,12 @@ function MainScreen() {
   const handleSaveBackendUrl = async (newUrl: string, newPin: string) => {
     setBackendUrl(newUrl);
     setAccessPin(newPin);
+    setBackendStatus('checking');
     await Promise.all([saveBackendUrl(newUrl), saveAccessPin(newPin)]);
+    void checkBackendHealth(newUrl, newPin).then((h) => {
+      setBackendStatus(h.ok ? 'ok' : 'error');
+      setBackendVersion(h.version ?? null);
+    });
     void loadUrl(activeSource.url, {
       backendOverride: newUrl,
       pinOverride: newPin,
@@ -822,6 +994,10 @@ function MainScreen() {
   };
 
   const handleGoBack = () => {
+    if (shortcutsVisible) {
+      setShortcutsVisible(false);
+      return true;
+    }
     if (selectedItem) {
       setSelectedItem(null);
       setOfflineQueue([]);
@@ -833,6 +1009,10 @@ function MainScreen() {
     }
     if (actionTarget) {
       setActionTarget(null);
+      return true;
+    }
+    if (filtersOpen) {
+      setFiltersOpen(false);
       return true;
     }
     if (bottomTab === 'downloads' && selectedDownloadAnimeKey) {
@@ -893,13 +1073,108 @@ function MainScreen() {
     return () => globalThis.window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // Global keyboard shortcuts for Web / Desktop (Ctrl+K, /, Alt+F, 1-4, R, ?, Esc)
+  const shortcutStateRef = useRef({
+    selectedItem,
+    settingsVisible,
+    pickerVisible,
+    actionTarget,
+    activeSource,
+    result,
+    bottomTab,
+  });
+  shortcutStateRef.current = {
+    selectedItem,
+    settingsVisible,
+    pickerVisible,
+    actionTarget,
+    activeSource,
+    result,
+    bottomTab,
+  };
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof globalThis.window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const st = shortcutStateRef.current;
+      // Do not steal shortcuts when fullscreen video player is active
+      if (st.selectedItem) return;
+
+      const target = ev.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        Boolean(target?.isContentEditable);
+
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+        ev.preventDefault();
+        setBottomTab('home');
+        setSearchOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 40);
+        return;
+      }
+
+      if (ev.altKey && ev.key.toLowerCase() === 'f') {
+        ev.preventDefault();
+        setBottomTab('home');
+        setSearchOpen(true);
+        setFiltersOpen((v) => !v);
+        return;
+      }
+
+      if (ev.key === 'Escape') {
+        if (st.settingsVisible) {
+          setSettingsVisible(false);
+          return;
+        }
+        goBackRef.current();
+        return;
+      }
+
+      if (inInput || st.settingsVisible || st.pickerVisible || st.actionTarget) return;
+
+      if (ev.key === '/') {
+        ev.preventDefault();
+        setBottomTab('home');
+        setSearchOpen(true);
+        setTimeout(() => searchInputRef.current?.focus(), 40);
+      } else if (ev.key === '?') {
+        ev.preventDefault();
+        setShortcutsVisible((v) => !v);
+      } else if (ev.key.toLowerCase() === 'r' && !ev.ctrlKey && !ev.metaKey && st.bottomTab === 'home') {
+        ev.preventDefault();
+        void loadUrl(st.result?.metadata.sourceUrl || st.activeSource.url, {
+          silentHistory: true,
+          refresh: true,
+        });
+      } else if (['1', '2', '3', '4'].includes(ev.key) && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        const idx = parseInt(ev.key, 10) - 1;
+        const src = FIXED_SOURCES[idx];
+        if (src) {
+          ev.preventDefault();
+          setBottomTab('home');
+          setActiveSource(src);
+          setGenresOpen(false);
+          setCatalogFilters({});
+          setSpotlightIdx(0);
+          void loadUrl(src.url, { silentHistory: true });
+        }
+      }
+    };
+    globalThis.window.addEventListener('keydown', onKeyDown);
+    return () => globalThis.window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const handleGlobalSearch = async (
     queryOverride?: string,
     sourceOverride?: SearchSourceFilter,
+    filtersOverride?: CatalogFilterValues,
   ) => {
     const q = (queryOverride ?? searchInput).trim();
-    if (!q) return;
-    if (verifyVaultCode(q)) {
+    const activeFlts = filtersOverride ?? catalogFilters;
+    const hasFlts = countActiveFilters(activeFlts) > 0;
+    if (!q && !hasFlts) return;
+    if (q && verifyVaultCode(q)) {
       setSearchInput('');
       Keyboard.dismiss();
       handleToggleVault(!vaultUnlocked);
@@ -911,11 +1186,18 @@ function MainScreen() {
     setLoading(true);
     setError(null);
     setEpisodeFilter('');
-    if (!activeSource.hidden && srcFilter !== 'ext_comic') {
+    setShowScrollTop(false);
+    if (q && !activeSource.hidden && srcFilter !== 'ext_comic') {
       void addRecentSearch(q).then(setRecentSearches);
     }
     try {
-      const data = await globalSearchMedia(backendUrl, q, accessPin, srcFilter);
+      const data = q
+        ? await globalSearchMedia(backendUrl, q, accessPin, srcFilter, activeFlts)
+        : await browseCatalogWithFilters(backendUrl, {
+            source: srcFilter,
+            filters: activeFlts,
+            pin: accessPin,
+          });
       if (reqId !== requestIdRef.current) return;
       if (result && result.adapter !== 'global-search') {
         setNavStack((prev) => [...prev, result]);
@@ -937,15 +1219,21 @@ function MainScreen() {
 
   const handleSearchSubmit = (queryOverride?: string) => {
     const q = (queryOverride ?? searchInput).trim();
-    if (!q) return;
-    if (verifyVaultCode(q)) {
+    const hasFlts = countActiveFilters(catalogFilters) > 0;
+    if (!q && !hasFlts) return;
+    if (q && verifyVaultCode(q)) {
       setSearchInput('');
       Keyboard.dismiss();
       handleToggleVault(!vaultUnlocked);
       return;
     }
-    if (/^https?:\/\//i.test(q)) {
+    if (q && /^https?:\/\//i.test(q)) {
       void loadUrl(q, { pushHistory: true });
+    } else if (hasFlts) {
+      if (q && !activeSource.hidden) {
+        void addRecentSearch(q).then(setRecentSearches);
+      }
+      void handleApplyCatalogFilters(catalogFilters);
     } else if (activeSource.searchUrlTemplate) {
       if (!activeSource.hidden) {
         void addRecentSearch(q).then(setRecentSearches);
@@ -1256,19 +1544,28 @@ function MainScreen() {
   };
 
   const renderPosterCard = (item: PageLink) => {
-    const refererForThumb = result?.metadata.sourceUrl?.startsWith('search://')
-      ? item.url
-      : result?.metadata.sourceUrl;
+    const refererForThumb =
+      result?.metadata.sourceUrl?.startsWith('search://') ||
+      result?.metadata.sourceUrl?.startsWith('browse://')
+        ? item.url
+        : result?.metadata.sourceUrl;
     const thumbUri = item.thumbnail
       ? buildProxyUrl(backendUrl, item.thumbnail, refererForThumb, accessPin)
       : undefined;
     const mangaCard = isMangaContext(item.url, result?.adapter);
+    const webCardProps =
+      Platform.OS === 'web'
+        ? ({ dataSet: { csCard: 'true' } } as Record<string, unknown>)
+        : undefined;
     return (
       <TouchableOpacity
         key={item.id}
         style={[styles.posterCard, { flex: 1 / gridColumns }]}
         onPress={() => setActionTarget(item)}
         activeOpacity={0.85}
+        accessibilityRole="button"
+        accessibilityLabel={item.title}
+        {...webCardProps}
       >
         <View style={styles.posterMediaWrap}>
           {thumbUri ? (
@@ -1282,6 +1579,11 @@ function MainScreen() {
               />
             </View>
           )}
+          {item.year ? (
+            <View style={styles.posterYearPill}>
+              <Text style={styles.posterYearText}>{item.year}</Text>
+            </View>
+          ) : null}
           {item.subtitle ? (
             <View style={styles.posterBadge}>
               <Text style={styles.posterBadgeText} numberOfLines={1}>
@@ -1297,70 +1599,318 @@ function MainScreen() {
     );
   };
 
+  const renderDesktopTopNav = () => {
+    if (!isWebDesktopBar) return null;
+    const isEmbedded = Boolean(getDesktopEmbeddedBackendUrl());
+    const isLocalHost =
+      isEmbedded || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/i.test(backendUrl);
+    const statusColor =
+      backendStatus === 'ok' ? '#22c55e' : backendStatus === 'error' ? '#ef4444' : '#f59e0b';
+    const navItems: Array<{
+      key: BottomTab;
+      label: string;
+      icon: keyof typeof Ionicons.glyphMap;
+      badge?: number;
+    }> = [
+      { key: 'home', label: 'Inicio', icon: 'home' },
+      { key: 'favorites', label: 'Favoritos', icon: 'heart', badge: visibleFavorites.length },
+      { key: 'history', label: 'Historial', icon: 'time' },
+      { key: 'servers', label: 'Fuentes', icon: 'extension-puzzle' },
+    ];
+
+    return (
+      <View style={styles.topNavShell}>
+        <View style={styles.topNavInner}>
+          {/* Left: Brand & live Rust engine status */}
+          <View style={styles.topBrandCluster}>
+            <TouchableOpacity
+              style={styles.brandBtn}
+              onPress={() => {
+                setBottomTab('home');
+                setNavStack([]);
+                setCatalogFilters({});
+                setFiltersOpen(false);
+                void loadUrl(activeSource.url, { silentHistory: true });
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="CineStream Inicio"
+            >
+              <View style={styles.brandMark}>
+                <Ionicons name="play" size={14} color="#ffffff" />
+              </View>
+              <Text style={styles.brandName}>CineStream</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.engineStatusPill}
+              onPress={() => setSettingsVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Estado del motor Rust y configuración"
+            >
+              <View style={[styles.engineDot, { backgroundColor: statusColor }]} />
+              <Text style={styles.engineStatusText}>
+                {isEmbedded ? 'Motor PC' : isLocalHost ? 'Local Rust' : 'Nube Rust'}
+                {backendVersion ? ` v${backendVersion}` : ''}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Center: Top Primary Navigation */}
+          <View style={styles.topNavTabs}>
+            {navItems.map((tab) => {
+              const active = bottomTab === tab.key;
+              return (
+                <TouchableOpacity
+                  key={tab.key}
+                  style={[styles.topNavTabBtn, active && styles.topNavTabBtnActive]}
+                  onPress={() => {
+                    if (tab.key !== bottomTab) setSavedSearchQuery('');
+                    setBottomTab(tab.key);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                >
+                  <Ionicons
+                    name={active ? tab.icon : (`${tab.icon}-outline` as keyof typeof Ionicons.glyphMap)}
+                    size={16}
+                    color={active ? '#e0e7ff' : '#94a3b8'}
+                  />
+                  <Text style={[styles.topNavTabText, active && styles.topNavTabTextActive]}>
+                    {tab.label}
+                  </Text>
+                  {typeof tab.badge === 'number' && tab.badge > 0 && (
+                    <View style={styles.topNavBadge}>
+                      <Text style={styles.topNavBadgeText}>{tab.badge}</Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          {/* Right: Clean Utility Actions */}
+          <View style={styles.topNavActions}>
+            {vaultUnlocked && (
+              <TouchableOpacity
+                style={[styles.topActionBtn, styles.topActionBtnPink]}
+                onPress={() => handleToggleVault(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Ocultar módulo privado"
+              >
+                <Ionicons name="eye-off-outline" size={16} color="#f472b6" />
+                <Text style={styles.topActionPinkText}>Ocultar</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              style={styles.topActionIconBtn}
+              onPress={handleSurprisePick}
+              disabled={(result?.pages?.length ?? 0) < 2}
+              accessibilityRole="button"
+              accessibilityLabel="Elegir título al azar"
+            >
+              <Ionicons name="dice-outline" size={18} color="#c4b5fd" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.topActionIconBtn}
+              onPress={() =>
+                void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
+                  silentHistory: true,
+                  refresh: true,
+                })
+              }
+              accessibilityRole="button"
+              accessibilityLabel="Recargar catálogo (R)"
+            >
+              <Ionicons name="refresh" size={18} color="#e2e8f0" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.topActionIconBtn}
+              onPress={() => setShortcutsVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Ver atajos de teclado (?)"
+            >
+              <Ionicons name="keypad-outline" size={18} color="#94a3b8" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.topActionIconBtn}
+              onPress={() => setSettingsVisible(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Configurar servidor y respaldos"
+            >
+              <Ionicons name="settings-outline" size={18} color="#e2e8f0" />
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+    );
+  };
+
+  const renderSpotlightBanner = (pages: PageLink[]) => {
+    if (
+      !isWide ||
+      pages.length === 0 ||
+      result?.adapter === 'global-search' ||
+      navStack.length > 0 ||
+      activeFilterCount > 0 ||
+      loading
+    ) {
+      return null;
+    }
+    const candidates = pages.filter((p) => Boolean(p.thumbnail)).slice(0, 6);
+    if (candidates.length === 0) return null;
+    const safeIdx = spotlightIdx % candidates.length;
+    const featured = candidates[safeIdx];
+    const thumbUri = featured.thumbnail
+      ? buildProxyUrl(backendUrl, featured.thumbnail, result?.metadata.sourceUrl, accessPin)
+      : undefined;
+    const isMangaFeatured = isMangaContext(featured.url, result?.adapter);
+    const isFeaturedFav = favorites.some((f) => f.url === featured.url);
+
+    return (
+      <View style={styles.spotlightCard}>
+        {thumbUri && (
+          <Image
+            source={{ uri: thumbUri }}
+            style={styles.spotlightBackdrop}
+            blurRadius={20}
+            resizeMode="cover"
+          />
+        )}
+        <View style={styles.spotlightScrim} />
+        <View style={styles.spotlightContent}>
+          {thumbUri && (
+            <Image source={{ uri: thumbUri }} style={styles.spotlightPoster} resizeMode="cover" />
+          )}
+          <View style={styles.spotlightInfo}>
+            <View style={styles.spotlightBadgeRow}>
+              <View style={[styles.spotlightSourceTag, { borderColor: activeSource.color }]}>
+                <View style={[styles.spotlightSourceDot, { backgroundColor: activeSource.color }]} />
+                <Text style={styles.spotlightSourceTagText}>
+                  Destacado en {activeSource.name}
+                </Text>
+              </View>
+              {featured.subtitle ? (
+                <View style={styles.spotlightSubBadge}>
+                  <Text style={styles.spotlightSubBadgeText}>{featured.subtitle}</Text>
+                </View>
+              ) : null}
+            </View>
+            <Text style={styles.spotlightTitle} numberOfLines={2}>
+              {featured.title}
+            </Text>
+            <View style={styles.spotlightActions}>
+              <TouchableOpacity
+                style={styles.spotlightPrimaryBtn}
+                onPress={() => {
+                  if (isMangaFeatured) {
+                    void openMangaForLink(featured);
+                  } else {
+                    void openServerPickerForUrl(featured.url, featured.title, featured.thumbnail);
+                  }
+                }}
+              >
+                <Ionicons name={isMangaFeatured ? 'book' : 'play'} size={15} color="#ffffff" />
+                <Text style={styles.spotlightPrimaryText}>
+                  {isMangaFeatured ? 'Leer ahora' : 'Ver ahora'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.spotlightSecondaryBtn}
+                onPress={() => void openInfoForLink(featured)}
+              >
+                <Ionicons name="information-circle-outline" size={16} color="#e2e8f0" />
+                <Text style={styles.spotlightSecondaryText}>Detalles</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.spotlightSecondaryBtn}
+                onPress={() =>
+                  void toggleFavorite({
+                    url: featured.url,
+                    title: featured.title,
+                    thumbnail: featured.thumbnail,
+                    savedAt: Date.now(),
+                    counts: { videos: 0, images: 0, pdfs: 0 },
+                  }).then(setFavorites)
+                }
+              >
+                <Ionicons
+                  name={isFeaturedFav ? 'heart' : 'heart-outline'}
+                  size={16}
+                  color={isFeaturedFav ? '#f43f5e' : '#e2e8f0'}
+                />
+                <Text style={styles.spotlightSecondaryText}>
+                  {isFeaturedFav ? 'En Favoritos' : 'Mi Lista'}
+                </Text>
+              </TouchableOpacity>
+              {candidates.length > 1 && (
+                <TouchableOpacity
+                  style={styles.spotlightNextBtn}
+                  onPress={() => setSpotlightIdx((i) => (i + 1) % candidates.length)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Ver siguiente destacado"
+                >
+                  <Ionicons name="chevron-forward" size={16} color="#cbd5e1" />
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+        </View>
+      </View>
+    );
+  };
+
   const renderCatalogView = () => {
     const pages = result?.pages ?? [];
     const allSources = visibleSources;
     const isGlobalSearch = result?.adapter === 'global-search';
+    const densityLabel =
+      gridDensity === 'compact' ? 'Compacta' : gridDensity === 'large' ? 'Amplia' : 'Normal';
 
     return (
       <View style={styles.flex1}>
-        {/* Top Source Bar */}
-        <View style={[styles.catalogHeader, isWide && styles.wideContainer]}>
-          <View style={styles.sourceSwitchRow}>
-            {navStack.length > 0 && (
-              <TouchableOpacity
-                style={styles.backPillBtn}
-                onPress={() => handleGoBack()}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="arrow-back" size={18} color="#f1f5f9" />
-                <Text style={styles.backPillText}>Atrás</Text>
-              </TouchableOpacity>
-            )}
-            {isWide ? (
-              allSources.map((src) => {
-                const selected = activeSource.id === src.id;
-                return (
-                  <TouchableOpacity
-                    key={src.id}
-                    style={[styles.sourcePill, selected && styles.sourcePillSelected]}
-                    onPress={() => {
-                      setActiveSource(src);
-                      setGenresOpen(false);
-                      void loadUrl(src.url, { silentHistory: true });
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <View style={[styles.sourceDot, { backgroundColor: src.color }]}>
-                      <Ionicons
-                        name={src.kind === 'manga' ? 'book' : 'play'}
-                        size={11}
-                        color="#09090b"
-                      />
-                    </View>
-                    <Text style={styles.sourcePillText}>{src.name}</Text>
-                  </TouchableOpacity>
-                );
-              })
-            ) : (
+        {/* Unified Top Controls Shell (pixel-aligned across sources, sections, search & filters) */}
+        <View style={styles.catalogControlsBand}>
+          <View style={[styles.catalogControlsInner, isWide && styles.wideContainer]}>
+            {/* Row 1: Sources Switcher Rail + Mobile Actions / Desktop Density */}
+            <View style={styles.sourceRowTop}>
+              {navStack.length > 0 && (
+                <TouchableOpacity
+                  style={styles.backPillBtn}
+                  onPress={() => handleGoBack()}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Volver atrás"
+                >
+                  <Ionicons name="arrow-back" size={16} color="#f1f5f9" />
+                  <Text style={styles.backPillText}>Atrás</Text>
+                </TouchableOpacity>
+              )}
+
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.mobileSourceStrip}
-                style={styles.mobileSourceScroll}
+                style={styles.sourceRailScroll}
+                contentContainerStyle={styles.sourceRailTrack}
               >
                 {allSources.map((src) => {
-                  const selected = activeSource.id === src.id;
+                  const selected = activeSource.id === src.id && !isGlobalSearch;
                   return (
                     <TouchableOpacity
                       key={src.id}
-                      style={[styles.sourcePill, selected && styles.sourcePillSelected]}
+                      style={[
+                        styles.sourcePill,
+                        selected && styles.sourcePillSelected,
+                        selected && { borderColor: src.color },
+                      ]}
                       onPress={() => {
                         setActiveSource(src);
                         setGenresOpen(false);
+                        setCatalogFilters({});
+                        setSpotlightIdx(0);
                         void loadUrl(src.url, { silentHistory: true });
                       }}
-                      activeOpacity={0.8}
+                      activeOpacity={0.82}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
                     >
                       <View style={[styles.sourceDot, { backgroundColor: src.color }]}>
                         <Ionicons
@@ -1369,257 +1919,355 @@ function MainScreen() {
                           color="#09090b"
                         />
                       </View>
-                      <Text style={styles.sourcePillText}>{src.name}</Text>
+                      <Text
+                        style={[
+                          styles.sourcePillText,
+                          selected && styles.sourcePillTextSelected,
+                        ]}
+                      >
+                        {src.name}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+
+              {isWebDesktopBar ? (
+                <TouchableOpacity
+                  style={styles.densityBtn}
+                  onPress={handleCycleGridDensity}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Cambiar densidad de cuadrícula (actual: ${densityLabel})`}
+                >
+                  <Ionicons name="grid-outline" size={14} color="#a5b4fc" />
+                  <Text style={styles.densityBtnText}>{densityLabel}</Text>
+                </TouchableOpacity>
+              ) : (
+                <View style={styles.headerIcons}>
+                  {vaultUnlocked && (
+                    <TouchableOpacity
+                      style={styles.headerIconBtn}
+                      onPress={() => handleToggleVault(false)}
+                    >
+                      <Ionicons name="eye-off-outline" size={19} color="#f472b6" />
+                    </TouchableOpacity>
+                  )}
+                  {pages.length > 2 && (
+                    <TouchableOpacity
+                      style={styles.headerIconBtn}
+                      onPress={handleSurprisePick}
+                    >
+                      <Ionicons name="dice-outline" size={20} color="#c4b5fd" />
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity
+                    style={[styles.headerIconBtn, searchOpen && styles.headerIconBtnActive]}
+                    onPress={() => setSearchOpen((v) => !v)}
+                  >
+                    <Ionicons name="search" size={20} color={searchOpen ? '#818cf8' : '#e2e8f0'} />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.headerIconBtn}
+                    onPress={() =>
+                      void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
+                        silentHistory: true,
+                        refresh: true,
+                      })
+                    }
+                  >
+                    <Ionicons name="refresh" size={19} color="#e2e8f0" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.headerIconBtn}
+                    onPress={() => setSettingsVisible(true)}
+                  >
+                    <Ionicons name="settings-outline" size={19} color="#e2e8f0" />
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
+
+            {/* Row 2: Native Source Sections (aligned flush with Row 1!) */}
+            {!isGlobalSearch && activeSource.sections && activeSource.sections.length > 0 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.sectionsScroll}
+                contentContainerStyle={styles.sectionsStripAligned}
+              >
+                {activeSource.sections.map((sec) => {
+                  const isCurrent =
+                    activeFilterCount === 0 && result?.metadata.sourceUrl === sec.url;
+                  return (
+                    <TouchableOpacity
+                      key={sec.url}
+                      style={[
+                        styles.sectionChip,
+                        isCurrent && styles.sectionChipActive,
+                      ]}
+                      onPress={() => {
+                        setCatalogFilters({});
+                        setSpotlightIdx(0);
+                        void loadUrl(sec.url, { pushHistory: true, silentHistory: true });
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.sectionChipText,
+                          isCurrent && styles.sectionChipTextActive,
+                        ]}
+                      >
+                        {sec.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+                {activeSource.genres && activeSource.genres.length > 0 && (
+                  <TouchableOpacity
+                    style={[styles.sectionChip, genresOpen && styles.sectionChipActive]}
+                    onPress={() => setGenresOpen((v) => !v)}
+                  >
+                    <View style={styles.chipIconRow}>
+                      <Ionicons
+                        name="pricetag-outline"
+                        size={13}
+                        color={genresOpen ? '#ffffff' : '#c4b5fd'}
+                      />
+                      <Text
+                        style={[
+                          styles.sectionChipText,
+                          genresOpen && styles.sectionChipTextActive,
+                        ]}
+                      >
+                        Géneros rápidos
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                )}
+              </ScrollView>
+            )}
+
+            {!isGlobalSearch && genresOpen && activeSource.genres && activeSource.genres.length > 0 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.sectionsScroll}
+                contentContainerStyle={styles.sectionsStripAligned}
+              >
+                {activeSource.genres.map((g) => {
+                  const isCurrent = result?.metadata.sourceUrl === g.url;
+                  return (
+                    <TouchableOpacity
+                      key={g.url}
+                      style={[styles.genreExploreChip, isCurrent && styles.sectionChipActive]}
+                      onPress={() => {
+                        setGenresOpen(false);
+                        setCatalogFilters({});
+                        void loadUrl(g.url, { pushHistory: true, silentHistory: true });
+                      }}
+                    >
+                      <Text
+                        style={[
+                          styles.genreExploreText,
+                          isCurrent && styles.sectionChipTextActive,
+                        ]}
+                      >
+                        {g.label}
+                      </Text>
                     </TouchableOpacity>
                   );
                 })}
               </ScrollView>
             )}
-          </View>
 
-          <View style={styles.headerIcons}>
-            {vaultUnlocked && (
-              <TouchableOpacity
-                style={styles.headerIconBtn}
-                onPress={() => handleToggleVault(false)}
-              >
-                <Ionicons name="eye-off-outline" size={20} color="#f472b6" />
-              </TouchableOpacity>
-            )}
-            {pages.length > 2 && (
-              <TouchableOpacity
-                style={styles.headerIconBtn}
-                onPress={handleSurprisePick}
-              >
-                <Ionicons name="dice-outline" size={21} color="#c4b5fd" />
-              </TouchableOpacity>
-            )}
-            <TouchableOpacity
-              style={[styles.headerIconBtn, searchOpen && styles.headerIconBtnActive]}
-              onPress={() => setSearchOpen((v) => !v)}
-            >
-              <Ionicons name="search" size={21} color={searchOpen ? '#818cf8' : '#e2e8f0'} />
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.headerIconBtn}
-              onPress={() =>
-                void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
-                  silentHistory: true,
-                  refresh: true,
-                })
-              }
-            >
-              <Ionicons name="refresh" size={20} color="#e2e8f0" />
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {!isGlobalSearch && activeSource.sections && activeSource.sections.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.sectionsScroll}
-            contentContainerStyle={[
-              styles.sectionsContainer,
-              isWide && styles.wideContainer,
-            ]}
-          >
-            {activeSource.sections.map((sec) => {
-              const isCurrent = result?.metadata.sourceUrl === sec.url;
-              return (
-                <TouchableOpacity
-                  key={sec.url}
-                  style={[styles.sectionChip, isCurrent && styles.sectionChipActive]}
-                  onPress={() =>
-                    void loadUrl(sec.url, { pushHistory: true, silentHistory: true })
-                  }
+            {/* Global Search Result Bar */}
+            {isGlobalSearch && (
+              <View style={styles.searchFilterBarAligned}>
+                <Text style={styles.searchResultBanner} numberOfLines={1}>
+                  {result?.metadata.title} ({pages.length})
+                </Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.searchFilterPills}
                 >
-                  <Text
-                    style={[
-                      styles.sectionChipText,
-                      isCurrent && styles.sectionChipTextActive,
-                    ]}
-                  >
-                    {sec.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-            {activeSource.genres && activeSource.genres.length > 0 && (
-              <TouchableOpacity
-                style={[styles.sectionChip, genresOpen && styles.sectionChipActive]}
-                onPress={() => setGenresOpen((v) => !v)}
-              >
-                <View style={styles.chipIconRow}>
-                  <Ionicons
-                    name="pricetag-outline"
-                    size={13}
-                    color={genresOpen ? '#ffffff' : '#c4b5fd'}
-                  />
-                  <Text
-                    style={[
-                      styles.sectionChipText,
-                      genresOpen && styles.sectionChipTextActive,
-                    ]}
-                  >
-                    Géneros
-                  </Text>
-                </View>
-              </TouchableOpacity>
+                  {(
+                    [
+                      { key: 'all', label: 'Todos' },
+                      { key: 'animeflv', label: 'AnimeFLV' },
+                      { key: 'jkanime', label: 'JKAnime' },
+                      { key: 'hackstore', label: 'Hackstore' },
+                      { key: 'leercapitulo', label: 'LeerCapitulo' },
+                      ...(vaultUnlocked
+                        ? ([{ key: 'ext_comic', label: vaultSource.name }] as const)
+                        : []),
+                    ] as { key: SearchSourceFilter; label: string }[]
+                  ).map((opt) => {
+                    const active = searchSourceFilter === opt.key;
+                    return (
+                      <TouchableOpacity
+                        key={opt.key}
+                        style={[styles.sectionChip, active && styles.sectionChipActive]}
+                        onPress={() => {
+                          setSearchSourceFilter(opt.key);
+                          void handleGlobalSearch(undefined, opt.key);
+                        }}
+                      >
+                        <Text
+                          style={[styles.sectionChipText, active && styles.sectionChipTextActive]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
             )}
-          </ScrollView>
-        )}
 
-        {!isGlobalSearch && genresOpen && activeSource.genres && activeSource.genres.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.sectionsScroll}
-            contentContainerStyle={[
-              styles.sectionsContainer,
-              isWide && styles.wideContainer,
-            ]}
-          >
-            {activeSource.genres.map((g) => {
-              const isCurrent = result?.metadata.sourceUrl === g.url;
-              return (
-                <TouchableOpacity
-                  key={g.url}
-                  style={[styles.genreExploreChip, isCurrent && styles.sectionChipActive]}
-                  onPress={() => {
-                    setGenresOpen(false);
-                    void loadUrl(g.url, { pushHistory: true, silentHistory: true });
-                  }}
-                >
-                  <Text
-                    style={[
-                      styles.genreExploreText,
-                      isCurrent && styles.sectionChipTextActive,
-                    ]}
-                  >
-                    {g.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-        )}
+            {/* Row 3: Search Command Bar + Native Filters Button */}
+            {(searchOpen || isWide) && (
+              <View style={styles.searchContainerAligned}>
+                <View style={styles.searchBarRowAligned}>
+                  <View style={styles.searchInputWrap}>
+                    <Ionicons
+                      name="search"
+                      size={16}
+                      color="#64748b"
+                      style={styles.searchLeadingIcon}
+                    />
+                    <TextInput
+                      ref={searchInputRef}
+                      style={styles.searchInput}
+                      value={searchInput}
+                      onChangeText={setSearchInput}
+                      placeholder={`Buscar en ${activeSource.name}, pegar URL o combinar filtros...`}
+                      placeholderTextColor="#71717a"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      returnKeyType="search"
+                      onSubmitEditing={() => handleSearchSubmit()}
+                    />
+                    {Platform.OS === 'web' && isWide && searchInput.length === 0 && (
+                      <View style={styles.kbdHintBadge}>
+                        <Text style={styles.kbdHintText}>Ctrl K</Text>
+                      </View>
+                    )}
+                    {searchInput.length > 0 && (
+                      <TouchableOpacity
+                        onPress={() => setSearchInput('')}
+                        style={styles.clearInputBtn}
+                        accessibilityRole="button"
+                        accessibilityLabel="Borrar búsqueda"
+                      >
+                        <Ionicons name="close-circle" size={17} color="#71717a" />
+                      </TouchableOpacity>
+                    )}
+                  </View>
 
-        {isGlobalSearch && (
-          <View style={[styles.searchFilterBar, isWide && styles.wideContainer]}>
-            <Text style={styles.searchResultBanner} numberOfLines={1}>
-              {result?.metadata.title} ({pages.length})
-            </Text>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.searchFilterPills}
-            >
-              {(
-                [
-                  { key: 'all', label: 'Todos' },
-                  { key: 'animeflv', label: 'AnimeFLV' },
-                  { key: 'jkanime', label: 'JKAnime' },
-                  { key: 'hackstore', label: 'Hackstore' },
-                  { key: 'leercapitulo', label: 'LeerCapitulo' },
-                  ...(vaultUnlocked
-                    ? ([{ key: 'ext_comic', label: vaultSource.name }] as const)
-                    : []),
-                ] as { key: SearchSourceFilter; label: string }[]
-              ).map((opt) => {
-                const active = searchSourceFilter === opt.key;
-                return (
                   <TouchableOpacity
-                    key={opt.key}
-                    style={[styles.sectionChip, active && styles.sectionChipActive]}
-                    onPress={() => {
-                      setSearchSourceFilter(opt.key);
-                      void handleGlobalSearch(undefined, opt.key);
-                    }}
+                    style={styles.searchGoBtn}
+                    onPress={() => handleSearchSubmit()}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Buscar en ${activeSource.name}`}
                   >
+                    <Ionicons name="arrow-forward" size={17} color="#ffffff" />
+                    {isWide && <Text style={styles.searchGoBtnText}>Buscar</Text>}
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.globalSearchBtn}
+                    onPress={() => void handleGlobalSearch()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Buscar en todas las fuentes"
+                  >
+                    <Ionicons name="sparkles-outline" size={15} color="#e0e7ff" />
+                    <Text style={styles.globalSearchText}>Todas</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.filterToggleBtn,
+                      (filtersOpen || activeFilterCount > 0) && styles.filterToggleBtnActive,
+                    ]}
+                    onPress={() => setFiltersOpen((v) => !v)}
+                    accessibilityRole="button"
+                    accessibilityLabel="Abrir filtros avanzados"
+                    accessibilityState={{ expanded: filtersOpen }}
+                  >
+                    <Ionicons
+                      name="options-outline"
+                      size={16}
+                      color={filtersOpen || activeFilterCount > 0 ? '#ffffff' : '#c4b5fd'}
+                    />
                     <Text
-                      style={[styles.sectionChipText, active && styles.sectionChipTextActive]}
+                      style={[
+                        styles.filterToggleText,
+                        (filtersOpen || activeFilterCount > 0) && styles.filterToggleTextActive,
+                      ]}
                     >
-                      {opt.label}
+                      Filtros
                     </Text>
+                    {activeFilterCount > 0 && (
+                      <View style={styles.filterCountPill}>
+                        <Text style={styles.filterCountPillText}>{activeFilterCount}</Text>
+                      </View>
+                    )}
                   </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
-        )}
+                </View>
 
-        {(searchOpen || isWide) && (
-          <View style={[styles.searchContainer, isWide && styles.wideContainer]}>
-            <View style={styles.searchBarRow}>
-              <View style={styles.searchInputWrap}>
-                <TextInput
-                  style={styles.searchInput}
-                  value={searchInput}
-                  onChangeText={setSearchInput}
-                  placeholder={`Buscar en ${activeSource.name} o pegar URL...`}
-                  placeholderTextColor="#71717a"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  returnKeyType="search"
-                  onSubmitEditing={() => handleSearchSubmit()}
+                {/* Native Rust Filter Panel & Active Filter Summary */}
+                <SearchFilterPanel
+                  visible={filtersOpen}
+                  loading={filterSchemaLoading}
+                  schema={filterSchema}
+                  values={catalogFilters}
+                  accentColor={activeSource.color}
+                  sourceName={activeSource.name}
+                  isGlobalMode={isGlobalSearch}
+                  onChange={handleFilterChange}
+                  onApply={() => {
+                    setFiltersOpen(false);
+                    void handleApplyCatalogFilters(catalogFilters);
+                  }}
+                  onClearAll={handleClearAllFilters}
+                  onClose={() => setFiltersOpen(false)}
                 />
-                {searchInput.length > 0 && (
-                  <TouchableOpacity
-                    onPress={() => setSearchInput('')}
-                    style={styles.clearInputBtn}
+
+                {recentSearches.length > 0 && (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={styles.recentRowAligned}
                   >
-                    <Ionicons name="close-circle" size={17} color="#71717a" />
-                  </TouchableOpacity>
+                    {recentSearches.map((term) => (
+                      <TouchableOpacity
+                        key={term}
+                        style={styles.recentChip}
+                        onPress={() => {
+                          setSearchInput(term);
+                          void handleGlobalSearch(term);
+                        }}
+                      >
+                        <Ionicons name="time-outline" size={12} color="#94a3b8" />
+                        <Text style={styles.recentChipText}>{term}</Text>
+                      </TouchableOpacity>
+                    ))}
+                    <TouchableOpacity
+                      style={styles.recentClearBtn}
+                      onPress={() => {
+                        void clearRecentSearches();
+                        setRecentSearches([]);
+                      }}
+                    >
+                      <Text style={styles.recentClearText}>Limpiar</Text>
+                    </TouchableOpacity>
+                  </ScrollView>
                 )}
               </View>
-              <TouchableOpacity
-                style={styles.searchGoBtn}
-                onPress={() => handleSearchSubmit()}
-              >
-                <Ionicons name="arrow-forward" size={18} color="#ffffff" />
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.globalSearchBtn}
-                onPress={() => void handleGlobalSearch()}
-              >
-                <Ionicons name="sparkles-outline" size={15} color="#e0e7ff" />
-                <Text style={styles.globalSearchText}>Todas</Text>
-              </TouchableOpacity>
-            </View>
-
-            {recentSearches.length > 0 && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.recentRow}
-              >
-                {recentSearches.map((term) => (
-                  <TouchableOpacity
-                    key={term}
-                    style={styles.recentChip}
-                    onPress={() => {
-                      setSearchInput(term);
-                      void handleGlobalSearch(term);
-                    }}
-                  >
-                    <Ionicons name="time-outline" size={12} color="#94a3b8" />
-                    <Text style={styles.recentChipText}>{term}</Text>
-                  </TouchableOpacity>
-                ))}
-                <TouchableOpacity
-                  style={styles.recentClearBtn}
-                  onPress={() => {
-                    void clearRecentSearches();
-                    setRecentSearches([]);
-                  }}
-                >
-                  <Text style={styles.recentClearText}>Limpiar</Text>
-                </TouchableOpacity>
-              </ScrollView>
             )}
           </View>
-        )}
+        </View>
 
         {visibleContinueWatching.length > 0 && navStack.length === 0 && (
           <View style={[styles.cwSection, isWide && styles.wideContainer]}>
@@ -1699,7 +2347,13 @@ function MainScreen() {
           renderSkeletonGrid()
         ) : groupedCatalogSections ? (
           <ScrollView
+            ref={catalogScrollRef}
             style={styles.flex1}
+            scrollEventThrottle={100}
+            onScroll={(e) => {
+              const y = e.nativeEvent.contentOffset.y;
+              setShowScrollTop(y > 460);
+            }}
             contentContainerStyle={[
               styles.gridContainer,
               isWide && styles.wideContainer,
@@ -1717,6 +2371,7 @@ function MainScreen() {
               />
             }
           >
+            {renderSpotlightBanner(pages)}
             {groupedCatalogSections.map((sec) => {
               const rows: PageLink[][] = [];
               for (let i = 0; i < sec.items.length; i += gridColumns) {
@@ -1760,11 +2415,18 @@ function MainScreen() {
           </ScrollView>
         ) : (
           <FlatList
+            ref={catalogFlatListRef}
             key={`grid-${gridColumns}`}
             data={pages}
             keyExtractor={(item) => item.id}
             numColumns={gridColumns}
             columnWrapperStyle={styles.gridRow}
+            scrollEventThrottle={100}
+            onScroll={(e) => {
+              const y = e.nativeEvent.contentOffset.y;
+              setShowScrollTop(y > 460);
+            }}
+            ListHeaderComponent={renderSpotlightBanner(pages) ?? undefined}
             contentContainerStyle={[
               styles.gridContainer,
               isWide && styles.wideContainer,
@@ -1796,17 +2458,39 @@ function MainScreen() {
               <View style={styles.centerBox}>
                 <Ionicons name="cloud-offline-outline" size={42} color="#52525b" />
                 <Text style={styles.mutedText}>
-                  Sin resultados. Verifica que el backend esté corriendo en {backendUrl}.
+                  {activeFilterCount > 0
+                    ? 'No hubo resultados con esa combinación de filtros. Prueba quitar alguno.'
+                    : `Sin resultados. Verifica que el backend esté corriendo en ${backendUrl}.`}
                 </Text>
-                <TouchableOpacity
-                  style={styles.primaryPillBtn}
-                  onPress={() => setSettingsVisible(true)}
-                >
-                  <Text style={styles.primaryPillBtnText}>Configurar Servidor</Text>
-                </TouchableOpacity>
+                {activeFilterCount > 0 ? (
+                  <TouchableOpacity
+                    style={styles.primaryPillBtn}
+                    onPress={handleClearAllFilters}
+                  >
+                    <Text style={styles.primaryPillBtnText}>Limpiar filtros</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity
+                    style={styles.primaryPillBtn}
+                    onPress={() => setSettingsVisible(true)}
+                  >
+                    <Text style={styles.primaryPillBtnText}>Configurar Servidor</Text>
+                  </TouchableOpacity>
+                )}
               </View>
             }
           />
+        )}
+
+        {showScrollTop && (
+          <TouchableOpacity
+            style={styles.scrollTopFab}
+            onPress={handleScrollToTop}
+            accessibilityRole="button"
+            accessibilityLabel="Subir al inicio"
+          >
+            <Ionicons name="arrow-up" size={20} color="#ffffff" />
+          </TouchableOpacity>
         )}
       </View>
     );
@@ -2739,10 +3423,18 @@ function MainScreen() {
 
   const renderSavedListTab = (mode: 'favorites' | 'history') => {
     const rawList = mode === 'favorites' ? visibleFavorites : visibleHistory;
+    const typeFiltered =
+      savedTypeFilter === 'all'
+        ? rawList
+        : rawList.filter((item) =>
+            savedTypeFilter === 'manga'
+              ? isMangaContext(item.url)
+              : !isMangaContext(item.url),
+          );
     const q = savedSearchQuery.trim().toLowerCase();
     const list = q
-      ? rawList.filter((item) => item.title.toLowerCase().includes(q))
-      : rawList;
+      ? typeFiltered.filter((item) => item.title.toLowerCase().includes(q))
+      : typeFiltered;
 
     return (
       <View style={styles.flex1}>
@@ -2752,16 +3444,47 @@ function MainScreen() {
               ? `Favoritos (${visibleFavorites.length})`
               : `Historial (${visibleHistory.length})`}
           </Text>
-          {mode === 'history' && visibleHistory.length > 0 && (
-            <TouchableOpacity
-              onPress={() => {
-                void clearHistory();
-                setHistory([]);
-              }}
-            >
-              <Text style={styles.seeMoreLink}>Limpiar</Text>
-            </TouchableOpacity>
-          )}
+          <View style={styles.savedHeaderRight}>
+            {rawList.length > 0 && (
+              <View style={styles.savedFilterPills}>
+                {(
+                  [
+                    { k: 'all', l: 'Todos' },
+                    { k: 'video', l: 'Anime / Video' },
+                    { k: 'manga', l: 'Manga' },
+                  ] as const
+                ).map((opt) => (
+                  <TouchableOpacity
+                    key={opt.k}
+                    style={[
+                      styles.sectionChip,
+                      savedTypeFilter === opt.k && styles.sectionChipActive,
+                    ]}
+                    onPress={() => setSavedTypeFilter(opt.k)}
+                  >
+                    <Text
+                      style={[
+                        styles.sectionChipText,
+                        savedTypeFilter === opt.k && styles.sectionChipTextActive,
+                      ]}
+                    >
+                      {opt.l}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
+            {mode === 'history' && visibleHistory.length > 0 && (
+              <TouchableOpacity
+                onPress={() => {
+                  void clearHistory();
+                  setHistory([]);
+                }}
+              >
+                <Text style={styles.seeMoreLink}>Limpiar</Text>
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
 
         {rawList.length > 3 && (
@@ -2882,6 +3605,9 @@ function MainScreen() {
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <StatusBar style="light" />
 
+      {/* Desktop / Wide Web Persistent Top Bar (hidden during fullscreen manga reader) */}
+      {!(bottomTab === 'home' && viewMode === 'reader') && renderDesktopTopNav()}
+
       <View style={styles.flex1}>
         {bottomTab === 'home' &&
           (viewMode === 'reader'
@@ -2906,8 +3632,8 @@ function MainScreen() {
         )}
       </View>
 
-      {/* Bottom Navigation Bar (hidden during fullscreen manga reading) */}
-      {!(bottomTab === 'home' && viewMode === 'reader') && (
+      {/* Bottom Navigation Bar (shown on mobile & narrow web; replaced by top bar on wide web/desktop) */}
+      {!isWebDesktopBar && !(bottomTab === 'home' && viewMode === 'reader') && (
       <SafeAreaView edges={['bottom']} style={styles.bottomBar}>
         {(
           (Platform.OS === 'web'
@@ -3088,16 +3814,56 @@ function MainScreen() {
         }}
       />
 
-      {/* Backend IP Settings */}
+      {/* Backend IP Settings & Library Backup */}
       <SettingsModal
         visible={settingsVisible}
         currentUrl={backendUrl}
         currentPin={accessPin}
         vaultUnlocked={vaultUnlocked}
         onToggleVault={handleToggleVault}
+        onLibraryImported={() => void handleReloadLibraryFromBackup()}
         onSave={(newUrl, newPin) => void handleSaveBackendUrl(newUrl, newPin)}
         onClose={() => setSettingsVisible(false)}
       />
+
+      {/* Keyboard Shortcuts Modal (Web / Desktop) */}
+      <Modal
+        visible={shortcutsVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShortcutsVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.actionBackdrop}
+          activeOpacity={1}
+          onPress={() => setShortcutsVisible(false)}
+        >
+          <View style={styles.shortcutsModal}>
+            <View style={styles.shortcutsHeader}>
+              <Text style={styles.shortcutsTitle}>Atajos de teclado</Text>
+              <TouchableOpacity onPress={() => setShortcutsVisible(false)}>
+                <Ionicons name="close" size={20} color="#94a3b8" />
+              </TouchableOpacity>
+            </View>
+            {[
+              ['Ctrl + K  o  /', 'Enfocar buscador'],
+              ['Alt + F', 'Abrir / cerrar filtros nativos'],
+              ['1 · 2 · 3 · 4', 'Cambiar fuente (AnimeFLV, JKAnime, Hackstore, LeerCapitulo)'],
+              ['R', 'Recargar catálogo actual'],
+              ['F11', 'Pantalla completa (App de escritorio)'],
+              ['Espacio · ← → · F · M', 'Controles en el reproductor de video'],
+              ['Esc', 'Cerrar modal / volver atrás'],
+            ].map(([keys, desc]) => (
+              <View key={keys} style={styles.shortcutRow}>
+                <View style={styles.shortcutKeyPill}>
+                  <Text style={styles.shortcutKeyText}>{keys}</Text>
+                </View>
+                <Text style={styles.shortcutDesc}>{desc}</Text>
+              </View>
+            ))}
+          </View>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -3114,7 +3880,7 @@ const styles = StyleSheet.create({
   flex1: { flex: 1 },
   wideContainer: {
     width: '100%',
-    maxWidth: 1180,
+    maxWidth: 1260,
     alignSelf: 'center',
   },
   sourceSwitchRow: {
@@ -3135,7 +3901,7 @@ const styles = StyleSheet.create({
     paddingRight: 6,
   },
   sourcePillSelected: {
-    backgroundColor: '#363b54',
+    backgroundColor: '#262b42',
     borderWidth: 1,
     borderColor: '#6366f1',
   },
@@ -3176,22 +3942,25 @@ const styles = StyleSheet.create({
   sourcePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#232634',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 20,
+    gap: 7,
+    backgroundColor: 'transparent',
+    borderWidth: 1,
+    borderColor: 'transparent',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 10,
+    minHeight: 34,
   },
   sourceDot: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   sourcePillText: {
-    color: '#f1f5f9',
-    fontSize: 15,
+    color: '#cbd5e1',
+    fontSize: 13.5,
     fontWeight: '700',
   },
   headerIcons: {
@@ -3246,37 +4015,45 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#1e212d',
+    backgroundColor: '#191d2b',
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#2d3142',
+    borderColor: '#2b3047',
     paddingRight: 6,
+    minHeight: 40,
   },
   searchInput: {
     flex: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
     color: '#f8fafc',
-    fontSize: 14,
+    fontSize: 13.5,
   },
   clearInputBtn: {
     padding: 4,
   },
   searchGoBtn: {
-    backgroundColor: '#6366f1',
-    padding: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#4f46e5',
+    paddingHorizontal: 13,
+    paddingVertical: 9,
     borderRadius: 12,
+    minHeight: 40,
   },
   globalSearchBtn: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 5,
-    backgroundColor: '#232634',
-    paddingHorizontal: 11,
-    paddingVertical: 11,
+    backgroundColor: '#202436',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#363b54',
+    borderColor: '#343a56',
+    minHeight: 40,
   },
   globalSearchText: {
     color: '#e0e7ff',
@@ -4360,5 +5137,503 @@ const styles = StyleSheet.create({
     color: '#f1f5f9',
     fontSize: 13,
     fontWeight: '600',
+  },
+  // Desktop / Web Unified Top Application Bar
+  topNavShell: {
+    backgroundColor: '#0d0f18',
+    borderBottomWidth: 1,
+    borderBottomColor: '#212538',
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+  },
+  topNavInner: {
+    width: '100%',
+    maxWidth: 1260,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 14,
+  },
+  topBrandCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  brandBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  brandMark: {
+    width: 30,
+    height: 30,
+    borderRadius: 9,
+    backgroundColor: '#4f46e5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  brandName: {
+    color: '#f8fafc',
+    fontSize: 16.5,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+  },
+  engineStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#161925',
+    borderWidth: 1,
+    borderColor: '#262b40',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  engineDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  engineStatusText: {
+    color: '#94a3b8',
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  topNavTabs: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#151824',
+    padding: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#23283c',
+  },
+  topNavTabBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 9,
+    minHeight: 34,
+  },
+  topNavTabBtnActive: {
+    backgroundColor: '#292e46',
+  },
+  topNavTabText: {
+    color: '#94a3b8',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  topNavTabTextActive: {
+    color: '#f8fafc',
+  },
+  topNavBadge: {
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#4f46e5',
+    paddingHorizontal: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  topNavBadgeText: {
+    color: '#ffffff',
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  topNavActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  topActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+    minHeight: 34,
+  },
+  topActionBtnPink: {
+    backgroundColor: 'rgba(236, 72, 153, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(244, 114, 182, 0.35)',
+  },
+  topActionPinkText: {
+    color: '#f9a8d4',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  topActionIconBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    backgroundColor: '#161925',
+    borderWidth: 1,
+    borderColor: '#252a3e',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Unified Pixel-Aligned Catalog Controls Band
+  catalogControlsBand: {
+    backgroundColor: '#11131d',
+    borderBottomWidth: 1,
+    borderBottomColor: '#202436',
+    paddingTop: 10,
+    paddingBottom: 6,
+  },
+  catalogControlsInner: {
+    paddingHorizontal: 14,
+    gap: 9,
+  },
+  sourceRowTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  sourceRailScroll: {
+    flex: 1,
+    flexGrow: 1,
+  },
+  sourceRailTrack: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#171a26',
+    padding: 4,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#252a3d',
+  },
+  sourcePillTextSelected: {
+    color: '#ffffff',
+  },
+  densityBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#181c2a',
+    borderWidth: 1,
+    borderColor: '#2b3148',
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 11,
+    minHeight: 36,
+  },
+  densityBtnText: {
+    color: '#cbd5e1',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  sectionsStripAligned: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingBottom: 2,
+  },
+  searchFilterBarAligned: {
+    gap: 6,
+  },
+  searchContainerAligned: {
+    gap: 7,
+  },
+  searchBarRowAligned: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  searchLeadingIcon: {
+    marginLeft: 12,
+  },
+  kbdHintBadge: {
+    backgroundColor: '#131622',
+    borderWidth: 1,
+    borderColor: '#2f354e',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    marginRight: 4,
+  },
+  kbdHintText: {
+    color: '#94a3b8',
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  searchGoBtnText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+    marginLeft: 4,
+  },
+  filterToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#202436',
+    borderWidth: 1,
+    borderColor: '#343a56',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    minHeight: 40,
+  },
+  filterToggleBtnActive: {
+    backgroundColor: '#4f46e5',
+    borderColor: '#818cf8',
+  },
+  filterToggleText: {
+    color: '#e0e7ff',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  filterToggleTextActive: {
+    color: '#ffffff',
+  },
+  filterCountPill: {
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: '#ffffff',
+    paddingHorizontal: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterCountPillText: {
+    color: '#312e81',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  recentRowAligned: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingBottom: 2,
+  },
+  posterYearPill: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    backgroundColor: 'rgba(10, 12, 20, 0.84)',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.12)',
+  },
+  posterYearText: {
+    color: '#e2e8f0',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  // Spotlight Hero Banner (Wide Web / Desktop)
+  spotlightCard: {
+    position: 'relative',
+    borderRadius: 16,
+    overflow: 'hidden',
+    backgroundColor: '#181c2c',
+    borderWidth: 1,
+    borderColor: '#2a3048',
+    marginBottom: 14,
+    marginTop: 6,
+    minHeight: 152,
+  },
+  spotlightBackdrop: {
+    ...StyleSheet.absoluteFill,
+    opacity: 0.42,
+  },
+  spotlightScrim: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(13, 15, 24, 0.72)',
+  },
+  spotlightContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 16,
+    padding: 16,
+  },
+  spotlightPoster: {
+    width: 88,
+    height: 124,
+    borderRadius: 10,
+    backgroundColor: '#1f2335',
+  },
+  spotlightInfo: {
+    flex: 1,
+    gap: 8,
+  },
+  spotlightBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  spotlightSourceTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(15, 18, 30, 0.85)',
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  spotlightSourceDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  spotlightSourceTagText: {
+    color: '#e2e8f0',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  spotlightSubBadge: {
+    backgroundColor: 'rgba(99, 102, 241, 0.24)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
+  },
+  spotlightSubBadgeText: {
+    color: '#c7d2fe',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  spotlightTitle: {
+    color: '#ffffff',
+    fontSize: 20,
+    fontWeight: '800',
+    lineHeight: 26,
+  },
+  spotlightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+    marginTop: 2,
+  },
+  spotlightPrimaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#4f46e5',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  spotlightPrimaryText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  spotlightSecondaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(30, 34, 52, 0.88)',
+    borderWidth: 1,
+    borderColor: '#373e5c',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  spotlightSecondaryText: {
+    color: '#e2e8f0',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  spotlightNextBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: 'rgba(30, 34, 52, 0.88)',
+    borderWidth: 1,
+    borderColor: '#373e5c',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 'auto',
+  },
+  // Floating Scroll-to-Top FAB
+  scrollTopFab: {
+    position: 'absolute',
+    right: 22,
+    bottom: 22,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: '#4f46e5',
+    borderWidth: 1,
+    borderColor: '#818cf8',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOpacity: 0.35,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  // Saved Tabs Filter Row
+  savedHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flexWrap: 'wrap',
+  },
+  savedFilterPills: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  // Keyboard Shortcuts Modal
+  shortcutsModal: {
+    width: '100%',
+    maxWidth: 460,
+    backgroundColor: '#181b28',
+    borderRadius: 18,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: '#2d334c',
+    gap: 12,
+  },
+  shortcutsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#262b40',
+  },
+  shortcutsTitle: {
+    color: '#f8fafc',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  shortcutRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  shortcutKeyPill: {
+    backgroundColor: '#11131e',
+    borderWidth: 1,
+    borderColor: '#333955',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 7,
+  },
+  shortcutKeyText: {
+    color: '#a5b4fc',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  shortcutDesc: {
+    flex: 1,
+    color: '#cbd5e1',
+    fontSize: 13,
+    textAlign: 'right',
   },
 });

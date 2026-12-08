@@ -4,7 +4,9 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use bytes::Bytes;
 use futures_util::TryStreamExt;
+use moka::future::Cache;
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
@@ -12,6 +14,14 @@ use serde_json::json;
 use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
+
+#[derive(Clone)]
+pub struct CachedImage {
+    pub bytes: Bytes,
+    pub content_type: String,
+}
+
+const MAX_CACHED_IMAGE_BYTES: usize = 512 * 1024;
 
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -132,6 +142,7 @@ pub fn rewrite_hls_playlist(
 
 pub async fn proxy_handler(
     State(client): State<Client>,
+    image_cache: Cache<String, CachedImage>,
     headers: HeaderMap,
     Query(q): Query<ProxyQuery>,
 ) -> Response {
@@ -207,6 +218,19 @@ pub async fn proxy_handler(
         .get("range")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+
+    // Instant in-memory hit for cached posters/covers (zero upstream roundtrip when browsing!)
+    if is_likely_image && !is_video_segment && !is_hls_url && range_header.is_none() {
+        if let Some(hit) = image_cache.get(target_url.as_str()).await {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", hit.content_type.as_str())
+                .header("cache-control", "public, max-age=3600")
+                .header("x-cache", "HIT")
+                .body(Body::from(hit.bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
 
     // Retry up to 3 times on transient upstream errors (429/5xx/HTTP2 reset)
     // and NEVER use a total .timeout() on streaming bodies — rely on Client connect/read timeouts!
@@ -432,6 +456,49 @@ pub async fn proxy_handler(
 
     if !has_cache_control && (upstream_ct.starts_with("image/") || is_video_segment) {
         resp_builder = resp_builder.header("cache-control", "public, max-age=3600");
+    }
+
+    // Cache small poster/thumbnail images in memory for blazing-fast catalog scrolling
+    let content_len = upstream
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    let should_cache_img = status == StatusCode::OK
+        && range_header.is_none()
+        && (upstream_ct.starts_with("image/") || is_likely_image)
+        && !is_video_segment
+        && !is_hls_url
+        && content_len.map(|l| l <= MAX_CACHED_IMAGE_BYTES).unwrap_or(true);
+
+    if should_cache_img {
+        if let Ok(full_bytes) = upstream.bytes().await {
+            if !full_bytes.is_empty() && full_bytes.len() <= MAX_CACHED_IMAGE_BYTES {
+                let ct_val = if upstream_ct.starts_with("image/") {
+                    upstream_ct.clone()
+                } else if lower_path.ends_with(".webp") {
+                    "image/webp".to_string()
+                } else if lower_path.ends_with(".png") {
+                    "image/png".to_string()
+                } else {
+                    "image/jpeg".to_string()
+                };
+                image_cache
+                    .insert(
+                        target_url.to_string(),
+                        CachedImage {
+                            bytes: full_bytes.clone(),
+                            content_type: ct_val,
+                        },
+                    )
+                    .await;
+            }
+            return resp_builder
+                .header("x-cache", "MISS")
+                .body(Body::from(full_bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        return StatusCode::BAD_GATEWAY.into_response();
     }
 
     let byte_stream = upstream

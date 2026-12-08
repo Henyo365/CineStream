@@ -184,6 +184,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                         group: None,
                         source: Some("TMO".to_string()),
                         score: None,
+                        year: None,
+                        kind: Some("Lectura".to_string()),
+                        rating: None,
                     });
                 }
             }
@@ -217,6 +220,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group: None,
                 source: Some("TMO".to_string()),
                 score: None,
+                year: None,
+                kind: Some("Lectura".to_string()),
+                rating: None,
             });
         }
 
@@ -257,6 +263,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group: None,
                 source: Some("TMO".to_string()),
                 score: None,
+                year: None,
+                kind: None,
+                rating: None,
             });
         }
 
@@ -341,11 +350,14 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             id: make_media_id(&href),
             url: href,
             title,
-            subtitle,
+            subtitle: subtitle.clone(),
             thumbnail: thumb,
             group: None,
             source: Some("TMO".to_string()),
             score: None,
+            year: None,
+            kind: subtitle,
+            rating: None,
         });
     }
 

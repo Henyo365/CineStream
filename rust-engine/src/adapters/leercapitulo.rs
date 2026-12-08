@@ -98,6 +98,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group: None,
                 source: Some("LeerCapitulo".to_string()),
                 score: None,
+                year: None,
+                kind: Some("Capítulo".to_string()),
+                rating: None,
             });
         }
 
@@ -150,17 +153,22 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
 
         let k_sel = sel(".k");
         let mut status: Option<String> = None;
+        let mut year: Option<String> = None;
         for li in doc.select(&sel(".lc-facts li")) {
             let key = li
                 .select(&k_sel)
                 .next()
                 .map(|el| normalize_whitespace(&el.text().collect::<String>()).to_lowercase())
                 .unwrap_or_default();
+            let full = normalize_whitespace(&li.text().collect::<String>());
             if key == "estado" {
-                let full = normalize_whitespace(&li.text().collect::<String>());
                 let val = full.trim_start_matches("Estado").trim().to_string();
                 if !val.is_empty() {
                     status = Some(val);
+                }
+            } else if key.contains("año") || key.contains("ano") || key.contains("public") {
+                if let Some(y) = full.split_whitespace().find(|w| w.len() == 4 && w.chars().all(|c| c.is_ascii_digit())) {
+                    year = Some(y.to_string());
                 }
             }
         }
@@ -214,6 +222,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group: None,
                 source: Some("LeerCapitulo".to_string()),
                 score: None,
+                year: year.clone(),
+                kind: Some("Capítulo".to_string()),
+                rating: None,
             });
         }
 
@@ -223,6 +234,7 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
         base.metadata.description = synopsis;
         base.metadata.poster = poster_img;
         base.metadata.status = status;
+        base.metadata.year = year;
         if !genres.is_empty() {
             base.metadata.genres = Some(genres);
         }
@@ -292,10 +304,10 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             .next()
             .map(|el| normalize_whitespace(&el.text().collect::<String>()))
             .filter(|s| !s.is_empty());
-        let subtitle = match (kind, chap) {
+        let subtitle = match (kind.as_deref(), chap.as_deref()) {
             (Some(k), Some(c)) => Some(format!("{k} • {c}")),
-            (Some(k), None) => Some(k),
-            (None, Some(c)) => Some(c),
+            (Some(k), None) => Some(k.to_string()),
+            (None, Some(c)) => Some(c.to_string()),
             (None, None) => None,
         };
 
@@ -308,6 +320,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             group: None,
             source: Some("LeerCapitulo".to_string()),
             score: None,
+            year: None,
+            kind,
+            rating: None,
         });
     }
 
@@ -356,6 +371,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             group: Some("Tendencias".to_string()),
             source: Some("LeerCapitulo".to_string()),
             score: None,
+            year: None,
+            kind: Some("Manga".to_string()),
+            rating: None,
         });
     }
 
@@ -403,6 +421,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             group: Some("Últimos capítulos".to_string()),
             source: Some("LeerCapitulo".to_string()),
             score: None,
+            year: None,
+            kind: Some("Manga".to_string()),
+            rating: None,
         });
     }
 

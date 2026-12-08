@@ -1,5 +1,9 @@
 import { Platform } from 'react-native';
-import type { ExtractionResult } from '../types';
+import type {
+  CatalogFilterValues,
+  ExtractionResult,
+  SourceFilterSchema,
+} from '../types';
 
 const DEFAULT_TIMEOUT_MS = 22_000;
 const HEALTH_TIMEOUT_MS = 7_000;
@@ -226,25 +230,137 @@ export type SearchSourceFilter =
   | 'leercapitulo'
   | 'ext_comic';
 
+export async function fetchFilterSchema(
+  backendUrl: string,
+  source: SearchSourceFilter = 'all',
+  pin?: string,
+): Promise<SourceFilterSchema | null> {
+  const base = normalizeBackendUrl(backendUrl);
+  const headers: Record<string, string> = {};
+  if (pin) headers['x-access-pin'] = pin;
+  try {
+    const params = new URLSearchParams({ source });
+    const res = await fetchWithTimeout(
+      `${base}/api/filters?${params.toString()}`,
+      { method: 'GET', headers },
+      10_000,
+    );
+    if (!res.ok) return null;
+    return await parseJsonSafe<SourceFilterSchema>(res);
+  } catch {
+    return null;
+  }
+}
+
+function buildFilterSearchParams(
+  query: string | undefined,
+  source: SearchSourceFilter,
+  filters?: CatalogFilterValues,
+): URLSearchParams {
+  const params = new URLSearchParams();
+  if (query && query.trim()) params.set('q', query.trim());
+  if (source) params.set('source', source);
+  if (filters) {
+    for (const [k, v] of Object.entries(filters)) {
+      if (typeof v === 'string' && v.trim()) {
+        params.set(k, v.trim());
+      }
+    }
+  }
+  return params;
+}
+
+function buildDirectJkBrowseUrl(query: string | undefined, filters?: CatalogFilterValues): string {
+  const hasDirFilters = Boolean(
+    filters?.genre ||
+      filters?.kind ||
+      filters?.status ||
+      filters?.year ||
+      filters?.demografia ||
+      filters?.categoria ||
+      filters?.letter ||
+      filters?.sort === 'popular' ||
+      filters?.sort === 'az',
+  );
+  if (query && query.trim() && !hasDirFilters) {
+    return `https://jkanime.net/buscar/${encodeURIComponent(query.trim())}/`;
+  }
+  const p = new URLSearchParams();
+  if (filters?.sort === 'popular') p.set('filtro', 'popularidad');
+  else if (filters?.sort === 'az') p.set('filtro', 'nombre');
+  if (filters?.genre) p.set('genero', filters.genre);
+  if (filters?.kind) p.set('tipo', filters.kind);
+  if (filters?.status) p.set('estado', filters.status);
+  if (filters?.demografia) p.set('demografia', filters.demografia);
+  if (filters?.categoria) p.set('categoria', filters.categoria);
+  if (filters?.year) p.set('fecha', filters.year);
+  if (filters?.letter) p.set('letra', filters.letter.toUpperCase());
+  const qs = p.toString();
+  return qs ? `https://jkanime.net/directorio?${qs}` : 'https://jkanime.net/directorio';
+}
+
+export async function browseCatalogWithFilters(
+  backendUrl: string,
+  opts: {
+    source: SearchSourceFilter;
+    query?: string;
+    filters?: CatalogFilterValues;
+    pin?: string;
+  },
+): Promise<ExtractionResult> {
+  const base = normalizeBackendUrl(backendUrl);
+  const headers: Record<string, string> = {};
+  if (opts.pin) headers['x-access-pin'] = opts.pin;
+
+  // On Android native with cloud backend, JKAnime directory/search can fetch residentially on device
+  if (Platform.OS !== 'web' && opts.source === 'jkanime') {
+    const jkUrl = buildDirectJkBrowseUrl(opts.query, opts.filters);
+    try {
+      const directRes = await extractMediaFromUrl(backendUrl, jkUrl, { pin: opts.pin });
+      if (opts.query?.trim() && jkUrl.includes('/directorio')) {
+        const qNorm = opts.query.trim().toLowerCase();
+        directRes.pages = (directRes.pages ?? []).filter((p) =>
+          p.title.toLowerCase().includes(qNorm),
+        );
+      }
+      return directRes;
+    } catch {
+      // fall through to Rust /api/browse
+    }
+  }
+
+  const params = buildFilterSearchParams(opts.query, opts.source, opts.filters);
+  const res = await fetchWithTimeout(
+    `${base}/api/browse?${params.toString()}`,
+    { method: 'GET', headers },
+    25_000,
+  );
+  const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
+  if (!res.ok || !data) {
+    throw new Error(data?.error || `Error aplicando filtros (${res.status})`);
+  }
+  return data;
+}
+
 export async function globalSearchMedia(
   backendUrl: string,
   query: string,
   pin?: string,
   source: SearchSourceFilter = 'all',
+  filters?: CatalogFilterValues,
 ): Promise<ExtractionResult> {
   const base = normalizeBackendUrl(backendUrl);
   const headers: Record<string, string> = {};
   if (pin) headers['x-access-pin'] = pin;
 
-  const params = new URLSearchParams({ q: query.trim() });
-  if (source !== 'all') params.set('source', source);
+  const params = buildFilterSearchParams(query, source, filters);
 
   const shouldSupplementJk =
     Platform.OS !== 'web' && (source === 'all' || source === 'jkanime');
   const jkSearchPromise = shouldSupplementJk
     ? extractMediaFromUrl(
         backendUrl,
-        `https://jkanime.net/buscar/${encodeURIComponent(query.trim())}/`,
+        buildDirectJkBrowseUrl(query, filters),
         { pin },
       ).catch(() => null)
     : Promise.resolve(null);

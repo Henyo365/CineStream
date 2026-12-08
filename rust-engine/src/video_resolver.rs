@@ -95,13 +95,36 @@ pub fn extract_direct_stream_from_text(text: &str) -> Option<(String, String)> {
         return Some((url, "video/mp4".to_string()));
     }
 
-    // Explicit HLS key (file/src/source/hls2/hls4)
+    // Explicit HLS key (file/src/source/hls2/hls3/hls4/url)
     static HLS_KEY_RE: OnceLock<Regex> = OnceLock::new();
     let hls_key = HLS_KEY_RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:file|src|source|hls\d?)\s*[:=]\s*["'](https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*)["']"#).unwrap()
+        Regex::new(r#"(?i)(?:file|src|source|hls\d?|playlist|url)\s*[:=]\s*["'](https?://[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*)["']"#).unwrap()
     });
     if let Some(caps) = hls_key.captures(&normalized) {
         return Some((caps[1].to_string(), "application/x-mpegURL".to_string()));
+    }
+
+    // Streamtape robotlink / token pattern
+    static STAPE_RE: OnceLock<Regex> = OnceLock::new();
+    let stape_re = STAPE_RE.get_or_init(|| {
+        Regex::new(r#"(?i)get_video\?id=([^&"'\s<>]+)&expires=(\d+)&ip=([^&"'\s<>]+)&token=([^"'\s<>]+)"#).unwrap()
+    });
+    if let Some(caps) = stape_re.captures(&normalized) {
+        let u = format!(
+            "https://streamtape.com/get_video?id={}&expires={}&ip={}&token={}",
+            &caps[1], &caps[2], &caps[3], &caps[4]
+        );
+        return Some((u, "video/mp4".to_string()));
+    }
+
+    // OK.ru / VK embedded JSON HLS/MP4 URLs (&quot;hlsManifestUrl&quot;:&quot;https://...&quot;)
+    static OKRU_HLS_RE: OnceLock<Regex> = OnceLock::new();
+    let okru_hls = OKRU_HLS_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:hlsManifestUrl|ondemandHls)(?:\\"|&quot;|"):\s*(?:\\"|&quot;|")(https?://[^"&\\]+)"#).unwrap()
+    });
+    if let Some(caps) = okru_hls.captures(&normalized) {
+        let cleaned = caps[1].replace("\\u0026", "&").replace("&amp;", "&");
+        return Some((cleaned, "application/x-mpegURL".to_string()));
     }
 
     static M3U8_RE: OnceLock<Regex> = OnceLock::new();
@@ -397,15 +420,15 @@ async fn resolve_uncached(
         }
     }
 
-    // mp4upload.com
-    if host.contains("mp4upload.com") {
+    // mp4upload.com & yourupload.com
+    if host.contains("mp4upload.com") || host.contains("yourupload.com") {
         static MP4UPLOAD_RE: OnceLock<Regex> = OnceLock::new();
         let mp4u = MP4UPLOAD_RE
-            .get_or_init(|| Regex::new(r#"(?i)src\s*:\s*["'](https?://[^"']+\.mp4[^"']*)["']"#).unwrap());
+            .get_or_init(|| Regex::new(r#"(?i)(?:src|file)\s*:\s*["'](https?://[^"']+\.mp4[^"']*)["']"#).unwrap());
         if let Ok(resp) = client
             .get(&url_str)
             .header("User-Agent", DEFAULT_UA)
-            .header("Referer", "https://animeflv.or.at/")
+            .header("Referer", &origin_ref)
             .timeout(Duration::from_secs(12))
             .send()
             .await
@@ -415,8 +438,18 @@ async fn resolve_uncached(
                     if let Some(caps) = mp4u.captures(&html) {
                         return Ok(ResolvedVideo {
                             stream_url: caps[1].to_string(),
-                            referer: Some("https://www.mp4upload.com/".to_string()),
+                            referer: Some(origin_ref),
                             mime_type: Some("video/mp4".to_string()),
+                            is_embed: false,
+                            subtitles: None,
+                            unavailable_reason: None,
+                        });
+                    }
+                    if let Some((stream_url, mime_type)) = extract_direct_stream_from_text(&html) {
+                        return Ok(ResolvedVideo {
+                            stream_url,
+                            referer: Some(origin_ref),
+                            mime_type: Some(mime_type),
                             is_embed: false,
                             subtitles: None,
                             unavailable_reason: None,

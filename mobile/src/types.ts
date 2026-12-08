@@ -41,6 +41,9 @@ export interface PageLink {
   group?: string;
   source?: string;
   score?: number;
+  year?: string;
+  kind?: string;
+  rating?: string;
 }
 
 export interface ExtractionResult {
@@ -100,3 +103,29 @@ export interface ActiveDownloadState {
   bytesWritten?: number;
   totalBytes?: number;
 }
+
+export interface FilterOption {
+  value: string;
+  label: string;
+}
+
+export interface FilterGroupSchema {
+  key: string;
+  label: string;
+  options: FilterOption[];
+}
+
+export interface SourceFilterSchema {
+  source: string;
+  supportsQueryWithFilters: boolean;
+  groups: FilterGroupSchema[];
+}
+
+export type CatalogFilterValues = Partial<
+  Record<
+    'genre' | 'theme' | 'kind' | 'status' | 'year' | 'demografia' | 'categoria' | 'letter' | 'sort',
+    string
+  >
+>;
+
+export type GridDensity = 'compact' | 'normal' | 'large';

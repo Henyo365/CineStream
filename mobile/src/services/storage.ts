@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
-import type { FixedSource } from '../sources';
-import type { HistoryEntry } from '../types';
+import { isVaultUrl, type FixedSource } from '../sources';
+import type { GridDensity, HistoryEntry } from '../types';
 
 const BACKEND_URL_KEY = '@youanime/backend_url';
 const HISTORY_KEY = '@youanime/history';
@@ -11,6 +11,7 @@ const PROGRESS_KEY = '@youanime/progress';
 const CUSTOM_SOURCES_KEY = '@youanime/custom_sources';
 const ACCESS_PIN_KEY = '@youanime/access_pin';
 const RECENT_SEARCHES_KEY = '@youanime/recent_searches';
+const GRID_DENSITY_KEY = '@youanime/grid_density';
 
 export function getDesktopEmbeddedBackendUrl(): string | null {
   if (Platform.OS !== 'web' || typeof globalThis.window === 'undefined') return null;
@@ -246,4 +247,112 @@ export async function addRecentSearch(query: string): Promise<string[]> {
 
 export async function clearRecentSearches(): Promise<void> {
   await AsyncStorage.removeItem(RECENT_SEARCHES_KEY);
+}
+
+export async function loadGridDensity(): Promise<GridDensity> {
+  const raw = await AsyncStorage.getItem(GRID_DENSITY_KEY);
+  if (raw === 'compact' || raw === 'normal' || raw === 'large') return raw;
+  return 'normal';
+}
+
+export async function saveGridDensity(density: GridDensity): Promise<void> {
+  await AsyncStorage.setItem(GRID_DENSITY_KEY, density);
+}
+
+export interface LibraryBackupPayload {
+  app: 'CineStream';
+  version: number;
+  exportedAt: string;
+  favorites: HistoryEntry[];
+  watched: string[];
+  progress: Record<string, WatchProgress>;
+  customSources: FixedSource[];
+}
+
+export async function exportLibraryBackup(includeVault = false): Promise<string> {
+  const [favorites, watched, progress, customSources] = await Promise.all([
+    loadFavorites(),
+    loadWatchedEpisodes(),
+    loadPlaybackProgress(),
+    loadCustomSources(),
+  ]);
+  const filterUrl = (u?: string) => includeVault || !isVaultUrl(u);
+  const safeProgress: Record<string, WatchProgress> = {};
+  for (const [k, v] of Object.entries(progress)) {
+    if (filterUrl(k)) safeProgress[k] = v;
+  }
+  const payload: LibraryBackupPayload = {
+    app: 'CineStream',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    favorites: favorites.filter((f) => filterUrl(f.url)),
+    watched: watched.filter((u) => filterUrl(u)),
+    progress: safeProgress,
+    customSources: customSources.filter((s) => filterUrl(s.url)),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export async function importLibraryBackup(
+  rawJson: string,
+): Promise<{ favoritesCount: number; watchedCount: number }> {
+  const parsed = JSON.parse(rawJson) as Partial<LibraryBackupPayload>;
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('El respaldo JSON no es válido.');
+  }
+
+  const [existingFavs, existingWatched, existingProgress, existingCustom] = await Promise.all([
+    loadFavorites(),
+    loadWatchedEpisodes(),
+    loadPlaybackProgress(),
+    loadCustomSources(),
+  ]);
+
+  let nextFavs = existingFavs;
+  if (Array.isArray(parsed.favorites)) {
+    const map = new Map<string, HistoryEntry>();
+    for (const f of [...parsed.favorites, ...existingFavs]) {
+      if (f && typeof f.url === 'string' && f.url.trim()) {
+        if (!map.has(f.url)) map.set(f.url, f);
+      }
+    }
+    nextFavs = Array.from(map.values()).slice(0, 300);
+    await AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify(nextFavs));
+  }
+
+  let nextWatched = existingWatched;
+  if (Array.isArray(parsed.watched)) {
+    const set = new Set<string>([
+      ...parsed.watched.filter((u): u is string => typeof u === 'string'),
+      ...existingWatched,
+    ]);
+    nextWatched = Array.from(set).slice(0, 500);
+    await AsyncStorage.setItem(WATCHED_KEY, JSON.stringify(nextWatched));
+  }
+
+  if (parsed.progress && typeof parsed.progress === 'object') {
+    const merged: Record<string, WatchProgress> = { ...existingProgress };
+    for (const [k, v] of Object.entries(parsed.progress)) {
+      if (v && typeof v.duration === 'number' && typeof v.position === 'number') {
+        if (!merged[k] || (v.updatedAt || 0) > (merged[k].updatedAt || 0)) {
+          merged[k] = v;
+        }
+      }
+    }
+    await AsyncStorage.setItem(PROGRESS_KEY, JSON.stringify(merged));
+  }
+
+  if (Array.isArray(parsed.customSources)) {
+    const seen = new Set(existingCustom.map((s) => s.url));
+    const mergedCustom = [...existingCustom];
+    for (const s of parsed.customSources) {
+      if (s && typeof s.url === 'string' && !seen.has(s.url)) {
+        mergedCustom.push(s);
+        seen.add(s.url);
+      }
+    }
+    await AsyncStorage.setItem(CUSTOM_SOURCES_KEY, JSON.stringify(mergedCustom));
+  }
+
+  return { favoritesCount: nextFavs.length, watchedCount: nextWatched.length };
 }

@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod catalog;
 pub mod download;
 pub mod proxy;
 pub mod search;
@@ -7,6 +8,7 @@ pub mod url_utils;
 pub mod video_resolver;
 
 use crate::download::DownloadManager;
+use crate::proxy::CachedImage;
 use crate::types::{ExtractionResult, MediaItem, MediaType, PageMetadata, ResolvedVideo};
 use crate::url_utils::{extract_filename, make_media_id, validate_target_url};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -34,6 +36,7 @@ struct AppState {
     client: Client,
     extract_cache: Cache<String, ExtractionResult>,
     resolve_cache: Cache<String, ResolvedVideo>,
+    image_cache: Cache<String, CachedImage>,
     access_pin: Arc<String>,
     download_manager: DownloadManager,
 }
@@ -234,6 +237,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "requiresPin": !state.access_pin.is_empty(),
         "adapters": adapters::list_adapters(),
+        "features": ["filters", "browse", "image-cache", "smart-search"],
     }))
 }
 
@@ -368,15 +372,49 @@ async fn resolve_batch_handler(
 }
 
 #[derive(Deserialize)]
-struct SearchQuery {
-    q: Option<String>,
+struct FiltersQuery {
     source: Option<String>,
+}
+
+async fn filters_handler(Query(q): Query<FiltersQuery>) -> impl IntoResponse {
+    let src = q.source.as_deref().unwrap_or("all");
+    Json(catalog::get_filter_schema(src))
+}
+
+async fn browse_handler(
+    State(state): State<AppState>,
+    Query(q): Query<catalog::CatalogQuery>,
+) -> Response {
+    let state_clone = state.clone();
+    match catalog::run_filtered_browse(&q, move |url| {
+        let st = state_clone.clone();
+        async move { extract_url_cached(&st, &url, false).await }
+    })
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(msg) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": msg }))).into_response(),
+    }
 }
 
 async fn search_handler(
     State(state): State<AppState>,
-    Query(q): Query<SearchQuery>,
+    Query(q): Query<catalog::CatalogQuery>,
 ) -> Response {
+    let has_extra_filters = q.genre.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.theme.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.kind.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.status.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.year.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.demografia.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.categoria.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.letter.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || q.sort.as_deref().map(|s| !s.trim().is_empty() && s.trim() != "relevance").unwrap_or(false);
+
+    if has_extra_filters {
+        return browse_handler(State(state), Query(q)).await;
+    }
+
     let query = match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => v,
         None => {
@@ -403,7 +441,7 @@ async fn proxy_route_handler(
     headers: axum::http::HeaderMap,
     query: Query<proxy::ProxyQuery>,
 ) -> Response {
-    proxy::proxy_handler(State(state.client), headers, query).await
+    proxy::proxy_handler(State(state.client), state.image_cache, headers, query).await
 }
 
 async fn direct_download_route_handler(
@@ -465,21 +503,26 @@ pub fn build_app_router(port: u16, access_pin: String, public_dir: Option<PathBu
         .cookie_store(true)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(25))
-        .pool_max_idle_per_host(12)
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(24)
+        .pool_idle_timeout(Duration::from_secs(45))
         .tcp_keepalive(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(8))
         .build()
         .expect("failed to build HTTP client");
 
     let extract_cache = Cache::builder()
-        .max_capacity(300)
-        .time_to_live(Duration::from_secs(5 * 60))
+        .max_capacity(400)
+        .time_to_live(Duration::from_secs(6 * 60))
         .build();
 
     let resolve_cache = Cache::builder()
-        .max_capacity(200)
-        .time_to_live(Duration::from_secs(2 * 60))
+        .max_capacity(250)
+        .time_to_live(Duration::from_secs(3 * 60))
+        .build();
+
+    let image_cache = Cache::builder()
+        .max_capacity(400)
+        .time_to_live(Duration::from_secs(10 * 60))
         .build();
 
     let access_pin_arc = Arc::new(access_pin.trim().to_string());
@@ -489,6 +532,7 @@ pub fn build_app_router(port: u16, access_pin: String, public_dir: Option<PathBu
         client,
         extract_cache,
         resolve_cache,
+        image_cache,
         access_pin: access_pin_arc,
         download_manager,
     };
@@ -496,6 +540,8 @@ pub fn build_app_router(port: u16, access_pin: String, public_dir: Option<PathBu
     // JSON API routes WITH gzip compression
     let protected_json_api = Router::new()
         .route("/ping", get(ping_handler))
+        .route("/filters", get(filters_handler))
+        .route("/browse", get(browse_handler))
         .route(
             "/extract",
             get(extract_get_handler)
@@ -787,5 +833,85 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&text).expect("valid json");
         assert_eq!(body["ok"], true);
         assert_eq!(body["engine"], "rust");
+    }
+
+    #[test]
+    fn test_catalog_native_filter_urls_and_jkanime_top_horario() {
+        let jk_schema = catalog::get_filter_schema("jkanime");
+        assert!(jk_schema.groups.iter().any(|g| g.key == "genre"));
+        assert!(jk_schema.groups.iter().any(|g| g.key == "demografia"));
+
+        let jk_url = catalog::build_native_browse_url(
+            "jkanime",
+            &catalog::CatalogQuery {
+                genre: Some("accion".to_string()),
+                status: Some("emision".to_string()),
+                year: Some("2026".to_string()),
+                sort: Some("popular".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(jk_url.starts_with("https://jkanime.net/directorio?"));
+        assert!(jk_url.contains("genero=accion"));
+        assert!(jk_url.contains("estado=emision"));
+        assert!(jk_url.contains("fecha=2026"));
+        assert!(jk_url.contains("filtro=popularidad"));
+
+        let lc_url = catalog::build_native_browse_url(
+            "leercapitulo",
+            &catalog::CatalogQuery {
+                q: Some("solo".to_string()),
+                kind: Some("manhwa".to_string()),
+                genre: Some("accion".to_string()),
+                status: Some("emision".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(lc_url.contains("q=solo"));
+        assert!(lc_url.contains("type=manhwa"));
+        assert!(lc_url.contains("genre=action"));
+        assert!(lc_url.contains("status=ongoing"));
+
+        let top_url = Url::parse("https://jkanime.net/top").unwrap();
+        let top_html = r#"<html><body>
+            <div class="col toplist mb-4"><div class="card">
+                <a href="https://jkanime.net/one-piece/"><div class="card-img"><img class="card-img-top" src="https://cdn.jkdesa.com/op.jpg" alt="One Piece"></div></a>
+            </div></div>
+        </body></html>"#;
+        let top_res = adapters::extract_from_html(&top_url, top_html);
+        assert_eq!(top_res.pages.len(), 1);
+        assert_eq!(top_res.pages[0].title, "One Piece");
+        assert_eq!(top_res.pages[0].subtitle.as_deref(), Some("#1 Top"));
+
+        let hor_url = Url::parse("https://jkanime.net/horario").unwrap();
+        let hor_html = r#"<html><body>
+            <div class="box semana">
+                <h2>Lunes</h2>
+                <div class="cajas"><div class="boxx">
+                    <a href="https://jkanime.net/demo-lunes/"><img title="Demo Lunes" src="https://cdn.jkdesa.com/dl.jpg"></a>
+                    <div id="guardar-anime" data-tipo="Serie"></div>
+                </div></div>
+            </div>
+        </body></html>"#;
+        let hor_res = adapters::extract_from_html(&hor_url, hor_html);
+        assert_eq!(hor_res.pages.len(), 1);
+        assert_eq!(hor_res.pages[0].group.as_deref(), Some("Lunes"));
+        assert_eq!(hor_res.pages[0].kind.as_deref(), Some("Serie"));
+
+        let hs_genre_url = Url::parse("https://hackstore.is/genero/accion/").unwrap();
+        let hs_genre_html = r#"<html><body>
+            <div class="movie-thumbnail"><div class="movie-back">
+                <a href="https://hackstore.is/peliculas/street-fighter-2026/">
+                    <div class="poster-pad"><img class="imghacks lazy" data-src="https://image.tmdb.org/t/p/w300/sf.jpg" alt="Street Fighter (2026)" /></div>
+                </a>
+            </div></div>
+        </body></html>"#;
+        let hs_res = adapters::extract_from_html(&hs_genre_url, hs_genre_html);
+        assert_eq!(hs_res.pages.len(), 1);
+        assert_eq!(hs_res.pages[0].title, "Street Fighter (2026)");
+        assert_eq!(hs_res.pages[0].year.as_deref(), Some("2026"));
+        assert_eq!(hs_res.pages[0].kind.as_deref(), Some("Película"));
     }
 }

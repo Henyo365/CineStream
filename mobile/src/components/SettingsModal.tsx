@@ -1,9 +1,11 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
   Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -11,7 +13,12 @@ import {
   View,
 } from 'react-native';
 import { checkBackendHealth, type BackendHealthResult } from '../services/api';
-import { DEFAULT_BACKEND_URL, getDesktopEmbeddedBackendUrl } from '../services/storage';
+import {
+  DEFAULT_BACKEND_URL,
+  exportLibraryBackup,
+  getDesktopEmbeddedBackendUrl,
+  importLibraryBackup,
+} from '../services/storage';
 import { verifyVaultCode } from '../sources';
 
 interface SettingsModalProps {
@@ -20,6 +27,7 @@ interface SettingsModalProps {
   currentPin?: string;
   vaultUnlocked?: boolean;
   onToggleVault?: (unlock: boolean) => void;
+  onLibraryImported?: () => void;
   onSave: (newUrl: string, newPin: string) => void;
   onClose: () => void;
 }
@@ -39,6 +47,7 @@ export function SettingsModal({
   currentPin = '',
   vaultUnlocked = false,
   onToggleVault,
+  onLibraryImported,
   onSave,
   onClose,
 }: SettingsModalProps) {
@@ -50,6 +59,9 @@ export function SettingsModal({
   const [secretTapCount, setSecretTapCount] = useState(0);
   const [diagOpen, setDiagOpen] = useState(false);
   const [diagInput, setDiagInput] = useState('');
+  const [backupOpen, setBackupOpen] = useState(false);
+  const [backupJsonInput, setBackupJsonInput] = useState('');
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (visible) {
@@ -60,8 +72,65 @@ export function SettingsModal({
       setSecretTapCount(0);
       setDiagOpen(false);
       setDiagInput('');
+      setBackupOpen(false);
+      setBackupJsonInput('');
+      setBackupMsg(null);
     }
   }, [visible, currentUrl, currentPin]);
+
+  const handleExportBackup = async () => {
+    try {
+      const json = await exportLibraryBackup(vaultUnlocked);
+      if (Platform.OS === 'web' && typeof globalThis.document !== 'undefined') {
+        const blob = new Blob([json], { type: 'application/json' });
+        const dlUrl = URL.createObjectURL(blob);
+        const a = globalThis.document.createElement('a');
+        a.href = dlUrl;
+        a.download = `cinestream-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        globalThis.document.body.appendChild(a);
+        a.click();
+        setTimeout(() => {
+          URL.revokeObjectURL(dlUrl);
+          a.remove();
+        }, 1200);
+        setBackupMsg('Respaldo descargado (.json).');
+      } else {
+        await Clipboard.setStringAsync(json);
+        setBackupMsg('Respaldo copiado al portapapeles.');
+      }
+    } catch {
+      setBackupMsg('No se pudo exportar el respaldo.');
+    }
+  };
+
+  const handleImportBackup = async (raw?: string) => {
+    try {
+      const payload = (raw ?? backupJsonInput).trim();
+      if (!payload) {
+        setBackupMsg('Pega primero el JSON de tu respaldo.');
+        return;
+      }
+      const res = await importLibraryBackup(payload);
+      setBackupJsonInput('');
+      setBackupMsg(`Importado: ${res.favoritesCount} favoritos y ${res.watchedCount} vistos.`);
+      onLibraryImported?.();
+    } catch {
+      setBackupMsg('El texto no es un respaldo JSON válido de CineStream.');
+    }
+  };
+
+  const handlePickWebBackupFile = () => {
+    if (Platform.OS !== 'web' || typeof globalThis.document === 'undefined') return;
+    const input = globalThis.document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      void file.text().then((txt) => void handleImportBackup(txt));
+    };
+    input.click();
+  };
 
   const handleHeaderSecretTap = () => {
     setSecretTapCount((prev) => {
@@ -111,7 +180,11 @@ export function SettingsModal({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.backdrop}>
-        <View style={styles.card}>
+        <ScrollView
+          style={styles.cardScroll}
+          contentContainerStyle={styles.card}
+          showsVerticalScrollIndicator={false}
+        >
           <View style={styles.header}>
             <TouchableOpacity
               style={styles.titleRow}
@@ -293,6 +366,80 @@ export function SettingsModal({
             </View>
           )}
 
+          {/* Library Backup & Sync */}
+          <View style={styles.backupBox}>
+            <TouchableOpacity
+              style={styles.backupHeader}
+              onPress={() => setBackupOpen((v) => !v)}
+            >
+              <View style={styles.titleRow}>
+                <Ionicons name="cloud-download-outline" size={16} color="#a5b4fc" />
+                <Text style={styles.label}>Respaldo de Favoritos y Progreso</Text>
+              </View>
+              <Ionicons
+                name={backupOpen ? 'chevron-up' : 'chevron-down'}
+                size={16}
+                color="#94a3b8"
+              />
+            </TouchableOpacity>
+            {backupOpen && (
+              <View style={styles.backupBody}>
+                <View style={styles.backupBtnRow}>
+                  <TouchableOpacity
+                    style={styles.backupActionBtn}
+                    onPress={() => void handleExportBackup()}
+                  >
+                    <Ionicons name="download-outline" size={15} color="#e0e7ff" />
+                    <Text style={styles.backupActionText}>
+                      {Platform.OS === 'web' ? 'Exportar .json' : 'Copiar JSON'}
+                    </Text>
+                  </TouchableOpacity>
+                  {Platform.OS === 'web' ? (
+                    <TouchableOpacity
+                      style={styles.backupActionBtn}
+                      onPress={handlePickWebBackupFile}
+                    >
+                      <Ionicons name="push-outline" size={15} color="#e0e7ff" />
+                      <Text style={styles.backupActionText}>Importar .json</Text>
+                    </TouchableOpacity>
+                  ) : (
+                    <TouchableOpacity
+                      style={styles.backupActionBtn}
+                      onPress={() =>
+                        void Clipboard.getStringAsync().then((t) => {
+                          if (t) void handleImportBackup(t);
+                        })
+                      }
+                    >
+                      <Ionicons name="clipboard-outline" size={15} color="#e0e7ff" />
+                      <Text style={styles.backupActionText}>Pegar e importar</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                {Platform.OS !== 'web' && (
+                  <View style={styles.pinInputWrap}>
+                    <TextInput
+                      style={styles.pinInput}
+                      value={backupJsonInput}
+                      onChangeText={setBackupJsonInput}
+                      placeholder="O pega el JSON aquí..."
+                      placeholderTextColor="#71717a"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                    <TouchableOpacity
+                      onPress={() => void handleImportBackup()}
+                      style={styles.eyeBtn}
+                    >
+                      <Ionicons name="checkmark-circle" size={20} color="#818cf8" />
+                    </TouchableOpacity>
+                  </View>
+                )}
+                {backupMsg && <Text style={styles.backupMsg}>{backupMsg}</Text>}
+              </View>
+            )}
+          </View>
+
           <View style={styles.actions}>
             <TouchableOpacity
               style={styles.testBtn}
@@ -310,7 +457,7 @@ export function SettingsModal({
               <Text style={styles.saveBtnText}>Guardar</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
@@ -324,15 +471,62 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     padding: 20,
   },
+  cardScroll: {
+    width: '100%',
+    maxWidth: 440,
+    maxHeight: '90%',
+  },
   card: {
     width: '100%',
-    maxWidth: 420,
     backgroundColor: '#181a24',
     borderRadius: 18,
     padding: 20,
     borderWidth: 1,
     borderColor: '#2c3044',
     gap: 14,
+  },
+  backupBox: {
+    backgroundColor: '#12141e',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#262a3d',
+    padding: 12,
+    gap: 10,
+  },
+  backupHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  backupBody: {
+    gap: 8,
+  },
+  backupBtnRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  backupActionBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#23273a',
+    borderRadius: 9,
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderWidth: 1,
+    borderColor: '#323854',
+  },
+  backupActionText: {
+    color: '#e0e7ff',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  backupMsg: {
+    color: '#86efac',
+    fontSize: 12,
+    fontWeight: '600',
   },
   header: {
     flexDirection: 'row',

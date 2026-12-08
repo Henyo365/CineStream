@@ -68,7 +68,7 @@ where
     if filter == "all" || filter == "hackstore" {
         targets.push((
             "Hackstore",
-            format!("https://www.hackstore.fo/?s={encoded}"),
+            format!("https://hackstore.is/?s={encoded}"),
         ));
     }
     if filter == "all" || filter == "leercapitulo" {

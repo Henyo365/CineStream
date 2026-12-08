@@ -246,6 +246,9 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                     group: None,
                     source: Some("AnimeFLV".to_string()),
                     score: None,
+                    year: None,
+                    kind: Some("Episodio".to_string()),
+                    rating: None,
                 });
             }
         }
@@ -334,6 +337,11 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             }
 
             let group = format_day_group_from_url(&href);
+            let card_kind = if href.contains("/anime/") {
+                Some("Anime".to_string())
+            } else {
+                Some("Episodio".to_string())
+            };
             pages.push(PageLink {
                 id: make_media_id(&href),
                 url: href,
@@ -343,12 +351,15 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 group,
                 source: Some("AnimeFLV".to_string()),
                 score: None,
+                year: None,
+                kind: card_kind,
+                rating: None,
             });
         }
     }
 
     let next_page_url = doc
-        .select(&sel(r#"a.next.page-numbers, link[rel="next"]"#))
+        .select(&sel(r#"a.next.page-numbers, a[href*="episodes_page="].next, link[rel="next"]"#))
         .next()
         .and_then(|el| resolve_url(el.value().attr("href"), url));
 

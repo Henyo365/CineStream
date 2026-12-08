@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cinestream-desktop"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "cinestream-engine",
  "tauri",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "cinestream-engine"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
