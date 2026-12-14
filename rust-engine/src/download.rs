@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{watch, RwLock, Semaphore};
 use url::Url;
@@ -52,7 +52,12 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(local_port: u16, access_pin: Arc<String>) -> Self {
-        let temp_dir = std::env::temp_dir().join("cinestream_downloads");
+        let base_tmp = std::env::var("CINESTREAM_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let temp_dir = base_tmp.join("cinestream_downloads");
         let _ = std::fs::create_dir_all(&temp_dir);
 
         let manager = Self {
@@ -613,8 +618,16 @@ pub async fn start_download_job_handler(
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(err) => {
-                mark_job_error(&mgr, &jid, format!("ffmpeg no disponible: {err}")).await;
+            Err(_) => {
+                // Pure-Rust HLS segment downloader fallback (runs natively on Android without ffmpeg!)
+                if let Err(hls_err) =
+                    download_hls_pure_rust(&mgr, &jid, &local_url, &file_path, &mut cancel_rx).await
+                {
+                    let _ = tokio::fs::remove_file(&file_path).await;
+                    if !*cancel_rx.borrow() {
+                        mark_job_error(&mgr, &jid, hls_err).await;
+                    }
+                }
                 return;
             }
         };
@@ -735,6 +748,183 @@ pub async fn start_download_job_handler(
     });
 
     (StatusCode::ACCEPTED, Json(snapshot)).into_response()
+}
+
+async fn download_hls_pure_rust(
+    mgr: &DownloadManager,
+    jid: &str,
+    local_playlist_url: &str,
+    file_path: &PathBuf,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(25))
+        .build()
+        .map_err(|e| format!("Error iniciando cliente HLS: {e}"))?;
+
+    let mut active_url = local_playlist_url.to_string();
+    let mut playlist_text = String::new();
+
+    // Resolve master playlist -> highest-bandwidth media playlist (max 3 hops)
+    for _ in 0..3 {
+        if *cancel_rx.borrow() {
+            return Err("Descarga cancelada".to_string());
+        }
+        let resp = client
+            .get(&active_url)
+            .send()
+            .await
+            .map_err(|e| format!("Error cargando playlist HLS: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("El servidor HLS respondió HTTP {}", resp.status().as_u16()));
+        }
+        playlist_text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Error leyendo playlist HLS: {e}"))?;
+
+        if playlist_text.contains("#EXT-X-STREAM-INF") {
+            let base = Url::parse(&active_url).ok();
+            let mut next_variant: Option<String> = None;
+            let mut expect_uri = false;
+            for line in playlist_text.lines() {
+                let t = line.trim();
+                if t.starts_with("#EXT-X-STREAM-INF") {
+                    expect_uri = true;
+                } else if expect_uri && !t.is_empty() && !t.starts_with('#') {
+                    next_variant = base
+                        .as_ref()
+                        .and_then(|b| b.join(t).ok().map(|u| u.to_string()))
+                        .or_else(|| Some(t.to_string()));
+                    break;
+                }
+            }
+            if let Some(v) = next_variant {
+                active_url = v;
+                continue;
+            }
+        }
+        break;
+    }
+
+    if playlist_text.contains("#EXT-X-KEY:") && !playlist_text.contains("METHOD=NONE") {
+        return Err("Este servidor usa cifrado HLS AES-128. Prueba otro servidor para descargar.".to_string());
+    }
+
+    let base_url = Url::parse(&active_url).ok();
+    let mut segment_urls: Vec<String> = Vec::new();
+    for line in playlist_text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("#EXT-X-MAP:") {
+            if let Some(uri_start) = t.find("URI=\"") {
+                let rest = &t[uri_start + 5..];
+                if let Some(uri_end) = rest.find('"') {
+                    let raw = &rest[..uri_end];
+                    if let Some(resolved) = base_url
+                        .as_ref()
+                        .and_then(|b| b.join(raw).ok().map(|u| u.to_string()))
+                        .or_else(|| if raw.starts_with("http") { Some(raw.to_string()) } else { None })
+                    {
+                        segment_urls.push(resolved);
+                    }
+                }
+            }
+            continue;
+        }
+        if t.starts_with('#') {
+            continue;
+        }
+        if let Some(resolved) = base_url
+            .as_ref()
+            .and_then(|b| b.join(t).ok().map(|u| u.to_string()))
+            .or_else(|| if t.starts_with("http") { Some(t.to_string()) } else { None })
+        {
+            segment_urls.push(resolved);
+        }
+    }
+
+    if segment_urls.is_empty() {
+        return Err("No se encontraron segmentos de video en el stream HLS.".to_string());
+    }
+
+    let mut out_file = tokio::fs::File::create(file_path)
+        .await
+        .map_err(|e| format!("No se pudo crear archivo temporal: {e}"))?;
+
+    let total = segment_urls.len();
+    let mut completed: usize = 0;
+    let mut last_pct: u8 = 1;
+
+    // Fetch 4 segments concurrently per batch to maximize mobile bandwidth while preserving strict order
+    for chunk in segment_urls.chunks(4) {
+        if *cancel_rx.borrow() {
+            return Err("Descarga cancelada".to_string());
+        }
+
+        let futs = chunk.iter().map(|seg_url| {
+            let cli = client.clone();
+            let u = seg_url.clone();
+            async move {
+                for attempt in 0..2 {
+                    match cli.get(&u).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            if let Ok(b) = r.bytes().await {
+                                return Ok(b);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                }
+                Err("Error descargando segmento de video HLS".to_string())
+            }
+        });
+
+        let results = futures_util::future::join_all(futs).await;
+        for res in results {
+            let bytes = res?;
+            out_file
+                .write_all(&bytes)
+                .await
+                .map_err(|e| format!("Error guardando video: {e}"))?;
+            completed += 1;
+        }
+
+        let pct = ((completed * 99) / total).clamp(1, 99) as u8;
+        if pct > last_pct {
+            last_pct = pct;
+            let mut guard = mgr.jobs.write().await;
+            if let Some(rec) = guard.get_mut(jid) {
+                rec.snapshot.progress = pct;
+            }
+        }
+    }
+
+    out_file
+        .flush()
+        .await
+        .map_err(|e| format!("Error finalizando archivo: {e}"))?;
+    let meta = out_file
+        .metadata()
+        .await
+        .map_err(|e| format!("Error leyendo tamaño final: {e}"))?;
+    if meta.len() < 10_000 {
+        return Err("El video descargado está incompleto o vacío.".to_string());
+    }
+
+    let mut guard = mgr.jobs.write().await;
+    if let Some(rec) = guard.get_mut(jid) {
+        rec.snapshot.status = "ready".to_string();
+        rec.snapshot.progress = 100;
+        rec.snapshot.size_bytes = Some(meta.len());
+    }
+    Ok(())
 }
 
 async fn mark_job_error(mgr: &DownloadManager, jid: &str, msg: String) {

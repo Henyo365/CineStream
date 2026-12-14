@@ -798,9 +798,11 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
         }
     }
 
-    // 3e. Top Ranking page (/top — .toplist .card)
+    // 3e. Top Ranking page (/top — .toplist .card). Skip sidebar toplist on homepage when recent episodes were already extracted!
+    let is_top_page = url.path().to_lowercase().contains("/top");
     let card_title_top_sel = sel(".card-title, h5, h4, .title");
     let mut top_rank: usize = 0;
+    if is_top_page || pages.is_empty() {
     for top_el in doc.select(&sel(".toplist .card, .toplist")) {
         let a = match top_el.select(&item_link_sel).next() {
             Some(el) => el,
@@ -858,6 +860,7 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
             kind: Some("Anime".to_string()),
             rating: None,
         });
+    }
     }
 
     if next_page_url.is_none() {

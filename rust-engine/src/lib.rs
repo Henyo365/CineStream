@@ -510,18 +510,23 @@ pub fn build_app_router(port: u16, access_pin: String, public_dir: Option<PathBu
         .build()
         .expect("failed to build HTTP client");
 
+    #[cfg(target_os = "android")]
+    let (extract_cap, resolve_cap, image_cap) = (200u64, 150u64, 160u64);
+    #[cfg(not(target_os = "android"))]
+    let (extract_cap, resolve_cap, image_cap) = (400u64, 250u64, 400u64);
+
     let extract_cache = Cache::builder()
-        .max_capacity(400)
+        .max_capacity(extract_cap)
         .time_to_live(Duration::from_secs(6 * 60))
         .build();
 
     let resolve_cache = Cache::builder()
-        .max_capacity(250)
+        .max_capacity(resolve_cap)
         .time_to_live(Duration::from_secs(3 * 60))
         .build();
 
     let image_cache = Cache::builder()
-        .max_capacity(400)
+        .max_capacity(image_cap)
         .time_to_live(Duration::from_secs(10 * 60))
         .build();
 

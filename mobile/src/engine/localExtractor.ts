@@ -357,6 +357,10 @@ function extractAnimeFlv(url: string, html: string): ExtractionResult {
       }
       if (!title || title.length < 2 || title.toLowerCase() === 'animeflv') continue;
 
+      const isHomepage = url === 'https://animeflv.or.at/' || url === 'https://animeflv.or.at';
+      const dayGroup =
+        formatDayGroupFromUrl(href) ||
+        (isHomepage && href.includes('/anime/') ? 'Últimos animes agregados' : undefined);
       seenPages.add(href);
       pages.push({
         id: makeMediaId(href),
@@ -364,7 +368,7 @@ function extractAnimeFlv(url: string, html: string): ExtractionResult {
         title,
         subtitle: epBadge,
         thumbnail: thumb,
-        group: formatDayGroupFromUrl(href),
+        group: dayGroup,
         source: 'AnimeFLV',
         kind: href.includes('/anime/') ? 'Anime' : 'Episodio',
       });
@@ -793,8 +797,9 @@ function extractJkAnime(url: string, html: string): ExtractionResult {
     }
   }
 
-  // 3c. Top Ranking (/top — .toplist)
-  if (pages.length === 0 && /class="[^"]*toplist/i.test(html)) {
+  // 3c. Top Ranking (/top — .toplist; skip sidebar toplist on homepage!)
+  const isTopPage = url.toLowerCase().includes('/top');
+  if (pages.length === 0 && isTopPage && /class="[^"]*toplist/i.test(html)) {
     let rank = 0;
     for (const chunk of html.split(/<div[^>]+class="[^"]*toplist[^"]*"[^>]*>/i).slice(1)) {
       const aMatch = chunk.match(/<a[^>]+href="([^"]+)"/i);

@@ -14,9 +14,9 @@ import type {
   ExtractionResult,
   SourceFilterSchema,
 } from '../types';
-import { isStandaloneBackend } from './storage';
+import { isMobileEmbeddedRustUrl, isStandaloneBackend } from './storage';
 
-export { buildDirectMediaHeaders, isStandaloneBackend };
+export { buildDirectMediaHeaders, isMobileEmbeddedRustUrl, isStandaloneBackend };
 
 const DEFAULT_TIMEOUT_MS = 22_000;
 const HEALTH_TIMEOUT_MS = 7_000;
@@ -245,7 +245,7 @@ export async function extractMediaFromUrl(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (opts?.pin) headers['x-access-pin'] = opts.pin;
 
-  if (shouldPreferDeviceFetch(cleanUrl)) {
+  if (shouldPreferDeviceFetch(cleanUrl) && !isMobileEmbeddedRustUrl(backendUrl)) {
     try {
       return await extractViaDeviceFetch(base, cleanUrl, headers);
     } catch {
@@ -389,7 +389,7 @@ export async function browseCatalogWithFilters(
   if (opts.pin) headers['x-access-pin'] = opts.pin;
 
   // On Android native with cloud backend, JKAnime directory/search can fetch residentially on device
-  if (Platform.OS !== 'web' && opts.source === 'jkanime') {
+  if (Platform.OS !== 'web' && opts.source === 'jkanime' && !isMobileEmbeddedRustUrl(backendUrl)) {
     const jkUrl = buildDirectJkBrowseUrl(opts.query, opts.filters);
     try {
       const directRes = await extractMediaFromUrl(backendUrl, jkUrl, { pin: opts.pin });
@@ -450,7 +450,9 @@ export async function globalSearchMedia(
   const params = buildFilterSearchParams(query, source, filters);
 
   const shouldSupplementJk =
-    Platform.OS !== 'web' && (source === 'all' || source === 'jkanime');
+    Platform.OS !== 'web' &&
+    !isMobileEmbeddedRustUrl(backendUrl) &&
+    (source === 'all' || source === 'jkanime');
   const jkSearchPromise = shouldSupplementJk
     ? extractMediaFromUrl(
         backendUrl,
@@ -612,8 +614,10 @@ export async function resolveVideoUrl(
   if (isStandaloneBackend(backendUrl)) {
     return resolveVideoUrlLocal(cleanTarget, 0, refresh);
   }
-  const deviceJk = await resolveJkPlayerOnDevice(backendUrl, cleanTarget, pin);
-  if (deviceJk) return deviceJk;
+  if (!isMobileEmbeddedRustUrl(backendUrl)) {
+    const deviceJk = await resolveJkPlayerOnDevice(backendUrl, cleanTarget, pin);
+    if (deviceJk) return deviceJk;
+  }
 
   const base = normalizeBackendUrl(backendUrl);
   const headers: Record<string, string> = {};
@@ -654,7 +658,7 @@ export async function resolveVideoBatch(
   }
   const limited = urls.slice(0, 10);
   const jkUrls =
-    Platform.OS !== 'web'
+    Platform.OS !== 'web' && !isMobileEmbeddedRustUrl(backendUrl)
       ? limited.filter((u) => u.toLowerCase().includes('jkanime.net/jkplayer/'))
       : [];
   const backendUrls =

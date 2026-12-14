@@ -48,6 +48,8 @@ import {
   clearRecentSearches,
   DEFAULT_BACKEND_URL,
   getDesktopEmbeddedBackendUrl,
+  isLocalOnDeviceBackend,
+  isMobileEmbeddedRustUrl,
   loadAccessPin,
   loadBackendUrl,
   loadCustomSources,
@@ -176,6 +178,7 @@ function MainScreen() {
   const [filterSchemaLoading, setFilterSchemaLoading] = useState(false);
   const [catalogFilters, setCatalogFilters] = useState<CatalogFilterValues>({});
   const [spotlightIdx, setSpotlightIdx] = useState(0);
+  const [selectedDayGroup, setSelectedDayGroup] = useState<string | null>(null);
   const [shortcutsVisible, setShortcutsVisible] = useState(false);
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [savedTypeFilter, setSavedTypeFilter] = useState<'all' | 'video' | 'manga'>('all');
@@ -410,11 +413,22 @@ function MainScreen() {
   ) => {
     const filtersToUse = nextFilters ?? catalogFilters;
     const targetSrc = sourceOverride ?? activeFilterSourceKey;
+    // If no filters and no search text, stay on activeSource homepage (preserves Hoy / Ayer!)
+    if (
+      countActiveFilters(filtersToUse) === 0 &&
+      !searchInput.trim() &&
+      result?.adapter !== 'global-search'
+    ) {
+      setSelectedDayGroup(null);
+      void loadUrl(activeSource.url, { silentHistory: true });
+      return;
+    }
     const reqId = ++requestIdRef.current;
     Keyboard.dismiss();
     setLoading(true);
     setError(null);
     setEpisodeFilter('');
+    setSelectedDayGroup(null);
     setShowScrollTop(false);
     try {
       const data = await browseCatalogWithFilters(backendUrl, {
@@ -603,6 +617,7 @@ function MainScreen() {
         setNavStack([]);
       }
       setResult(data);
+      setSelectedDayGroup(null);
       setBottomTab('home');
 
       if (data.videos.length > 0) setGenericTab('videos');
@@ -1224,6 +1239,7 @@ function MainScreen() {
         }
       }
       setResult(data);
+      setSelectedDayGroup(null);
       setBottomTab('home');
     } catch (err) {
       if (reqId !== requestIdRef.current) return;
@@ -1763,6 +1779,7 @@ function MainScreen() {
   const renderSpotlightBanner = (pages: PageLink[]) => {
     if (
       pages.length === 0 ||
+      Boolean(groupedCatalogSections) ||
       result?.adapter === 'global-search' ||
       navStack.length > 0 ||
       activeFilterCount > 0 ||
@@ -1899,7 +1916,15 @@ function MainScreen() {
     const pages = result?.pages ?? [];
     const allSources = visibleSources;
     const isGlobalSearch = result?.adapter === 'global-search';
-    const isStandalone = isStandaloneBackend(backendUrl);
+    const isMobileRust = isMobileEmbeddedRustUrl(backendUrl);
+    const isLocalEngine = isLocalOnDeviceBackend(backendUrl);
+    const isFilteredBrowse =
+      activeFilterCount > 0 || Boolean(result?.metadata.sourceUrl?.startsWith('browse://'));
+    const visibleDayGroups = groupedCatalogSections
+      ? selectedDayGroup
+        ? groupedCatalogSections.filter((g) => g.title === selectedDayGroup)
+        : groupedCatalogSections
+      : null;
     const densityLabel =
       gridDensity === 'compact' ? 'Compacta' : gridDensity === 'large' ? 'Amplia' : 'Normal';
 
@@ -1918,6 +1943,7 @@ function MainScreen() {
                       setNavStack([]);
                       setCatalogFilters({});
                       setFiltersOpen(false);
+                      setSelectedDayGroup(null);
                       void loadUrl(activeSource.url, { silentHistory: true });
                     }}
                     activeOpacity={0.8}
@@ -1930,16 +1956,16 @@ function MainScreen() {
                   <TouchableOpacity
                     style={[
                       styles.mobileStatusPill,
-                      isStandalone && styles.mobileStatusPillDirect,
+                      isLocalEngine && styles.mobileStatusPillDirect,
                     ]}
                     onPress={() => setSettingsVisible(true)}
                     activeOpacity={0.8}
                   >
                     <Ionicons
-                      name={isStandalone ? 'flash' : 'server-outline'}
+                      name={isMobileRust ? 'hardware-chip' : isLocalEngine ? 'flash' : 'server-outline'}
                       size={11}
                       color={
-                        isStandalone
+                        isLocalEngine
                           ? '#4ade80'
                           : backendStatus === 'ok'
                             ? '#a5b4fc'
@@ -1949,10 +1975,10 @@ function MainScreen() {
                     <Text
                       style={[
                         styles.mobileStatusText,
-                        isStandalone && styles.mobileStatusTextDirect,
+                        isLocalEngine && styles.mobileStatusTextDirect,
                       ]}
                     >
-                      {isStandalone ? 'Directo' : 'Servidor'}
+                      {isMobileRust ? 'Rust Local' : isLocalEngine ? 'Directo' : 'Servidor'}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -2540,13 +2566,31 @@ function MainScreen() {
           </View>
         )}
 
+        {isFilteredBrowse && !isGlobalSearch && (
+          <View style={[styles.filteredNoticeBar, isWide && styles.wideContainer]}>
+            <View style={styles.filteredNoticeLeft}>
+              <Ionicons name="funnel" size={14} color="#a5b4fc" />
+              <Text style={styles.filteredNoticeText} numberOfLines={1}>
+                {pages.length} resultados filtrados en {activeSource.name}
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.filteredResetBtn}
+              onPress={handleClearAllFilters}
+            >
+              <Ionicons name="calendar-outline" size={13} color="#e0e7ff" />
+              <Text style={styles.filteredResetText}>Volver a Últimos</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
         {error && (
           <View style={styles.errorBox}>
             <Ionicons name="alert-circle-outline" size={18} color="#fca5a5" />
             <Text style={styles.errorText}>{error}</Text>
             <TouchableOpacity
               onPress={() =>
-                isStandalone
+                isLocalEngine
                   ? void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
                       silentHistory: true,
                       refresh: true,
@@ -2554,14 +2598,14 @@ function MainScreen() {
                   : setSettingsVisible(true)
               }
             >
-              <Text style={styles.errorAction}>{isStandalone ? 'Reintentar' : 'Configurar'}</Text>
+              <Text style={styles.errorAction}>{isLocalEngine ? 'Reintentar' : 'Configurar'}</Text>
             </TouchableOpacity>
           </View>
         )}
 
         {loading && pages.length === 0 ? (
           renderSkeletonGrid()
-        ) : groupedCatalogSections ? (
+        ) : groupedCatalogSections && visibleDayGroups ? (
           <ScrollView
             ref={catalogScrollRef}
             style={styles.flex1}
@@ -2587,17 +2631,77 @@ function MainScreen() {
               />
             }
           >
-            {renderSpotlightBanner(pages)}
-            {groupedCatalogSections.map((sec) => {
+            {/* Quick Day Filter Chips (Todos / Hoy / Ayer / ...) */}
+            {groupedCatalogSections.length > 1 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.dayQuickStrip}
+              >
+                <TouchableOpacity
+                  style={[
+                    styles.dayQuickChip,
+                    selectedDayGroup === null && styles.dayQuickChipActive,
+                  ]}
+                  onPress={() => setSelectedDayGroup(null)}
+                >
+                  <Text
+                    style={[
+                      styles.dayQuickText,
+                      selectedDayGroup === null && styles.dayQuickTextActive,
+                    ]}
+                  >
+                    Todos ({pages.length})
+                  </Text>
+                </TouchableOpacity>
+                {groupedCatalogSections.map((sec) => {
+                  const active = selectedDayGroup === sec.title;
+                  const isToday = sec.title.toLowerCase() === 'hoy';
+                  return (
+                    <TouchableOpacity
+                      key={`chip-${sec.title}`}
+                      style={[
+                        styles.dayQuickChip,
+                        isToday && styles.dayQuickChipToday,
+                        active && styles.dayQuickChipActive,
+                      ]}
+                      onPress={() => setSelectedDayGroup(active ? null : sec.title)}
+                    >
+                      {isToday && <View style={styles.todayLiveDot} />}
+                      <Text
+                        style={[
+                          styles.dayQuickText,
+                          isToday && styles.dayQuickTextToday,
+                          active && styles.dayQuickTextActive,
+                        ]}
+                      >
+                        {sec.title} ({sec.items.length})
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
+            {visibleDayGroups.map((sec) => {
               const rows: PageLink[][] = [];
               for (let i = 0; i < sec.items.length; i += gridColumns) {
                 rows.push(sec.items.slice(i, i + gridColumns));
               }
+              const isToday = sec.title.toLowerCase() === 'hoy';
               return (
                 <View key={sec.title} style={styles.dayGroupSection}>
                   <View style={styles.dayGroupHeader}>
-                    <Ionicons name="calendar-outline" size={16} color="#818cf8" />
-                    <Text style={styles.dayGroupTitle}>{sec.title}</Text>
+                    {isToday ? (
+                      <View style={styles.todayBadgePill}>
+                        <View style={styles.todayLiveDot} />
+                        <Text style={styles.todayBadgeText}>HOY</Text>
+                      </View>
+                    ) : (
+                      <Ionicons name="calendar-outline" size={16} color="#818cf8" />
+                    )}
+                    <Text style={styles.dayGroupTitle}>
+                      {isToday ? 'Estrenos de Hoy' : sec.title}
+                    </Text>
                     <Text style={styles.dayGroupCount}>({sec.items.length})</Text>
                   </View>
                   {rows.map((row, rIdx) => (
@@ -2676,7 +2780,7 @@ function MainScreen() {
                 <Text style={styles.mutedText}>
                   {activeFilterCount > 0
                     ? 'No hubo resultados con esa combinación de filtros. Prueba quitar alguno.'
-                    : isStandalone
+                    : isLocalEngine
                       ? 'Sin resultados por ahora. Revisa tu conexión a internet e intenta recargar.'
                       : `Sin resultados. Verifica que el backend esté corriendo en ${backendUrl}.`}
                 </Text>
@@ -2687,7 +2791,7 @@ function MainScreen() {
                   >
                     <Text style={styles.primaryPillBtnText}>Limpiar filtros</Text>
                   </TouchableOpacity>
-                ) : isStandalone ? (
+                ) : isLocalEngine ? (
                   <TouchableOpacity
                     style={styles.primaryPillBtn}
                     onPress={() =>
@@ -3192,6 +3296,7 @@ function MainScreen() {
         infoUrl={result.metadata.infoUrl}
         chapters={chapters}
         currentChapterUrl={result.metadata.sourceUrl}
+        watchedUrls={watchedUrls}
         hasPrev={hasPrev}
         hasNext={hasNext}
         onPrev={() => {
@@ -5998,5 +6103,101 @@ const styles = StyleSheet.create({
   spotlightIconOnlyBtnMobile: {
     paddingHorizontal: 8,
     paddingVertical: 6,
+  },
+  filteredNoticeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    backgroundColor: 'rgba(79, 70, 229, 0.14)',
+    borderBottomWidth: 1,
+    borderBottomColor: 'rgba(129, 140, 248, 0.25)',
+  },
+  filteredNoticeLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  filteredNoticeText: {
+    color: '#e0e7ff',
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
+  filteredResetBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#4f46e5',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  filteredResetText: {
+    color: '#ffffff',
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  dayQuickStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingTop: 4,
+    paddingBottom: 2,
+  },
+  dayQuickChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#1a1e2c',
+    borderWidth: 1,
+    borderColor: '#2c3147',
+  },
+  dayQuickChipToday: {
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderColor: 'rgba(52, 211, 153, 0.35)',
+  },
+  dayQuickChipActive: {
+    backgroundColor: '#4f46e5',
+    borderColor: '#818cf8',
+  },
+  dayQuickText: {
+    color: '#cbd5e1',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  dayQuickTextToday: {
+    color: '#6ee7b7',
+  },
+  dayQuickTextActive: {
+    color: '#ffffff',
+  },
+  todayLiveDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#4ade80',
+  },
+  todayBadgePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(52, 211, 153, 0.4)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  todayBadgeText: {
+    color: '#4ade80',
+    fontSize: 10.5,
+    fontWeight: '800',
+    letterSpacing: 0.4,
   },
 });

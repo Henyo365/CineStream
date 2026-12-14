@@ -17,10 +17,13 @@ import {
 import { checkBackendHealth, type BackendHealthResult } from '../services/api';
 import {
   DEFAULT_BACKEND_URL,
+  ensureMobileRustEngine,
   exportLibraryBackup,
   getDesktopEmbeddedBackendUrl,
+  getMobileEmbeddedRustUrl,
   importLibraryBackup,
-  isStandaloneBackend,
+  isLocalOnDeviceBackend,
+  isMobileEmbeddedRustUrl,
   STANDALONE_BACKEND_URL,
 } from '../services/storage';
 import { verifyVaultCode } from '../sources';
@@ -57,7 +60,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [url, setUrl] = useState(currentUrl);
   const [mobileMode, setMobileMode] = useState<'local' | 'external'>(
-    isStandaloneBackend(currentUrl) ? 'local' : 'external',
+    isLocalOnDeviceBackend(currentUrl) ? 'local' : 'external',
   );
   const [pin, setPin] = useState(currentPin);
   const [showPin, setShowPin] = useState(false);
@@ -72,7 +75,7 @@ export function SettingsModal({
 
   useEffect(() => {
     if (visible) {
-      const isLocal = isStandaloneBackend(currentUrl);
+      const isLocal = isLocalOnDeviceBackend(currentUrl);
       setMobileMode(isLocal ? 'local' : 'external');
       setUrl(isLocal ? '' : currentUrl);
       setPin(currentPin);
@@ -185,13 +188,15 @@ export function SettingsModal({
   };
 
   const isMobileNative = Platform.OS !== 'web';
+  const hasMobileRust = Boolean(getMobileEmbeddedRustUrl() || isMobileEmbeddedRustUrl(currentUrl));
   const showExternalInputs = !isMobileNative || mobileMode === 'external';
 
   const handleTest = async () => {
     setTesting(true);
     setHealth(null);
     if (isMobileNative && mobileMode === 'local') {
-      const res = await checkBackendHealth(STANDALONE_BACKEND_URL);
+      const rustUrl = getMobileEmbeddedRustUrl() || (await ensureMobileRustEngine());
+      const res = await checkBackendHealth(rustUrl || STANDALONE_BACKEND_URL);
       setHealth(res);
       setTesting(false);
       return;
@@ -203,9 +208,10 @@ export function SettingsModal({
     setTesting(false);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (isMobileNative && mobileMode === 'local') {
-      onSave(STANDALONE_BACKEND_URL, '');
+      const rustUrl = getMobileEmbeddedRustUrl() || (await ensureMobileRustEngine());
+      onSave(rustUrl || STANDALONE_BACKEND_URL, '');
       onClose();
       return;
     }
@@ -265,7 +271,7 @@ export function SettingsModal({
                     mobileMode === 'local' && styles.modeSwitchTextActiveLocal,
                   ]}
                 >
-                  Modo Autónomo
+                  Modo Rust Local
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
@@ -299,18 +305,24 @@ export function SettingsModal({
             <View style={styles.standaloneBox}>
               <View style={styles.standaloneHeader}>
                 <View style={styles.titleRow}>
-                  <Ionicons name="phone-portrait-outline" size={17} color="#4ade80" />
-                  <Text style={styles.standaloneTitle}>Motor Directo en tu Celular</Text>
+                  <Ionicons name="hardware-chip-outline" size={17} color="#4ade80" />
+                  <Text style={styles.standaloneTitle}>
+                    {hasMobileRust ? 'Motor Rust 100% Integrado' : 'Motor Directo en tu Celular'}
+                  </Text>
                 </View>
                 <View style={styles.standaloneBadge}>
-                  <Text style={styles.standaloneBadgeText}>SIN SERVIDOR</Text>
+                  <Text style={styles.standaloneBadgeText}>
+                    {hasMobileRust ? 'RUST LOCAL' : 'SIN SERVIDOR'}
+                  </Text>
                 </View>
               </View>
               <Text style={styles.standaloneBody}>
-                No necesitas configurar ninguna URL. AnimeFLV, JKAnime, Hackstore y LeerCapitulo se cargan y resuelven directo desde tu conexión, con búsqueda, filtros y reproductor nativo HD integrados.
+                {hasMobileRust
+                  ? 'El motor nativo en Rust corre directamente dentro de tu teléfono (127.0.0.1) sin depender de ningún servidor externo. AnimeFLV, JKAnime, Hackstore, LeerCapitulo, búsqueda, filtros, caché de imágenes y descargas offline HLS/MP4 funcionan 100% en tu celular.'
+                  : 'No necesitas configurar ninguna URL. AnimeFLV, JKAnime, Hackstore y LeerCapitulo se cargan y resuelven directo desde tu conexión, con búsqueda, filtros y reproductor nativo HD integrados.'}
               </Text>
               <Text style={styles.standaloneHint}>
-                Solo cambia a "Servidor Externo" si quieres conectar un PC propio para descargas HLS con ffmpeg.
+                Igual que la app de escritorio, ya no necesitas poner ninguna URL de servidor.
               </Text>
             </View>
           ) : (
@@ -578,23 +590,23 @@ export function SettingsModal({
           </View>
 
           <View style={styles.actions}>
-            {showExternalInputs && (
-              <TouchableOpacity
-                style={styles.testBtn}
-                onPress={() => void handleTest()}
-                disabled={testing}
-              >
-                {testing ? (
-                  <ActivityIndicator size="small" color="#e4e4e7" />
-                ) : (
-                  <Text style={styles.testBtnText}>Probar conexión</Text>
-                )}
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity
+              style={styles.testBtn}
+              onPress={() => void handleTest()}
+              disabled={testing}
+            >
+              {testing ? (
+                <ActivityIndicator size="small" color="#e4e4e7" />
+              ) : (
+                <Text style={styles.testBtnText}>
+                  {isMobileNative && mobileMode === 'local' ? 'Verificar Rust' : 'Probar conexión'}
+                </Text>
+              )}
+            </TouchableOpacity>
 
-            <TouchableOpacity style={styles.saveBtn} onPress={handleSave}>
+            <TouchableOpacity style={styles.saveBtn} onPress={() => void handleSave()}>
               <Text style={styles.saveBtnText}>
-                {isMobileNative && mobileMode === 'local' ? 'Usar Modo Autónomo' : 'Guardar'}
+                {isMobileNative && mobileMode === 'local' ? 'Usar Motor Rust' : 'Guardar'}
               </Text>
             </TouchableOpacity>
           </View>

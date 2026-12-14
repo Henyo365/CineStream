@@ -2,8 +2,16 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import { isVaultUrl, type FixedSource } from '../sources';
 import type { GridDensity, HistoryEntry } from '../types';
+import {
+  ensureMobileRustEngine,
+  getMobileEmbeddedRustUrl,
+  isMobileEmbeddedRustUrl,
+} from './rustNative';
+
+export { ensureMobileRustEngine, getMobileEmbeddedRustUrl, isMobileEmbeddedRustUrl };
 
 const BACKEND_URL_KEY = '@youanime/backend_url';
+const RUST_MIGRATION_KEY = '@youanime/migrated_rust_v250';
 const HISTORY_KEY = '@youanime/history';
 const FAVORITES_KEY = '@youanime/favorites';
 const WATCHED_KEY = '@youanime/watched';
@@ -12,6 +20,8 @@ const CUSTOM_SOURCES_KEY = '@youanime/custom_sources';
 const ACCESS_PIN_KEY = '@youanime/access_pin';
 const RECENT_SEARCHES_KEY = '@youanime/recent_searches';
 const GRID_DENSITY_KEY = '@youanime/grid_density';
+const READER_PREFS_KEY = '@youanime/reader_prefs';
+const MANGA_PAGE_PROGRESS_KEY = '@youanime/manga_page_progress';
 
 export const STANDALONE_BACKEND_URL = 'local';
 const LEGACY_PLACEHOLDER_URL = 'http://192.168.1.100:3001';
@@ -71,6 +81,11 @@ export interface WatchProgress {
   thumbnail?: string;
 }
 
+export function isLocalOnDeviceBackend(url?: string | null): boolean {
+  if (Platform.OS === 'web') return Boolean(getDesktopEmbeddedBackendUrl());
+  return isStandaloneBackend(url) || isMobileEmbeddedRustUrl(url ?? undefined);
+}
+
 export async function loadBackendUrl(): Promise<string> {
   const desktopUrl = getDesktopEmbeddedBackendUrl();
   const saved = await AsyncStorage.getItem(BACKEND_URL_KEY);
@@ -81,9 +96,25 @@ export async function loadBackendUrl(): Promise<string> {
     }
   }
   if (Platform.OS !== 'web') {
+    // Boot embedded 100% native Rust engine on Android when available
+    const mobileRustUrl = await ensureMobileRustEngine();
+    const migrated = await AsyncStorage.getItem(RUST_MIGRATION_KEY);
+    if (!migrated) {
+      await AsyncStorage.setItem(RUST_MIGRATION_KEY, '1');
+      if (mobileRustUrl) {
+        await AsyncStorage.setItem(BACKEND_URL_KEY, STANDALONE_BACKEND_URL);
+        return mobileRustUrl;
+      }
+    }
     const trimmed = (saved ?? '').trim();
-    if (!trimmed || trimmed === LEGACY_PLACEHOLDER_URL) {
-      return STANDALONE_BACKEND_URL;
+    if (
+      !trimmed ||
+      trimmed === STANDALONE_BACKEND_URL ||
+      trimmed === 'direct' ||
+      trimmed === LEGACY_PLACEHOLDER_URL ||
+      /^http:\/\/127\.0\.0\.1:\d+\/?$/i.test(trimmed)
+    ) {
+      return mobileRustUrl || STANDALONE_BACKEND_URL;
     }
     return trimmed;
   }
@@ -372,4 +403,83 @@ export async function importLibraryBackup(
   }
 
   return { favoritesCount: nextFavs.length, watchedCount: nextWatched.length };
+}
+
+export type MangaReadingMode = 'continuous' | 'paged-ltr' | 'paged-rtl';
+export type MangaFitMode = 'width' | 'contain' | 'original';
+export type MangaThemeMode = 'normal' | 'night' | 'dark';
+
+export interface MangaReaderPrefs {
+  readingMode: MangaReadingMode;
+  fitMode: MangaFitMode;
+  themeMode: MangaThemeMode;
+  brightness: number; // 0.45..1.0
+  showPageHud: boolean;
+}
+
+export const DEFAULT_MANGA_READER_PREFS: MangaReaderPrefs = {
+  readingMode: 'continuous',
+  fitMode: 'width',
+  themeMode: 'normal',
+  brightness: 1,
+  showPageHud: true,
+};
+
+export async function loadMangaReaderPrefs(): Promise<MangaReaderPrefs> {
+  try {
+    const raw = await AsyncStorage.getItem(READER_PREFS_KEY);
+    if (!raw) return DEFAULT_MANGA_READER_PREFS;
+    const parsed = JSON.parse(raw) as Partial<MangaReaderPrefs>;
+    return {
+      readingMode:
+        parsed.readingMode === 'paged-ltr' || parsed.readingMode === 'paged-rtl'
+          ? parsed.readingMode
+          : 'continuous',
+      fitMode:
+        parsed.fitMode === 'contain' || parsed.fitMode === 'original' ? parsed.fitMode : 'width',
+      themeMode:
+        parsed.themeMode === 'night' || parsed.themeMode === 'dark' ? parsed.themeMode : 'normal',
+      brightness:
+        typeof parsed.brightness === 'number'
+          ? Math.min(1, Math.max(0.45, parsed.brightness))
+          : 1,
+      showPageHud: typeof parsed.showPageHud === 'boolean' ? parsed.showPageHud : true,
+    };
+  } catch {
+    return DEFAULT_MANGA_READER_PREFS;
+  }
+}
+
+export async function saveMangaReaderPrefs(prefs: MangaReaderPrefs): Promise<void> {
+  await AsyncStorage.setItem(READER_PREFS_KEY, JSON.stringify(prefs));
+}
+
+export async function loadMangaPageProgress(chapterUrl: string): Promise<number> {
+  if (!chapterUrl) return 1;
+  try {
+    const raw = await AsyncStorage.getItem(MANGA_PAGE_PROGRESS_KEY);
+    if (!raw) return 1;
+    const map = JSON.parse(raw) as Record<string, { page: number; updatedAt: number }>;
+    const saved = map[chapterUrl];
+    return saved && Number.isFinite(saved.page) && saved.page >= 1 ? Math.floor(saved.page) : 1;
+  } catch {
+    return 1;
+  }
+}
+
+export async function saveMangaPageProgress(chapterUrl: string, page: number): Promise<void> {
+  if (!chapterUrl || !Number.isFinite(page) || page < 1) return;
+  try {
+    const raw = await AsyncStorage.getItem(MANGA_PAGE_PROGRESS_KEY);
+    const map: Record<string, { page: number; updatedAt: number }> = raw
+      ? (JSON.parse(raw) as Record<string, { page: number; updatedAt: number }>)
+      : {};
+    map[chapterUrl] = { page: Math.floor(page), updatedAt: Date.now() };
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, 120);
+    await AsyncStorage.setItem(MANGA_PAGE_PROGRESS_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage errors
+  }
 }

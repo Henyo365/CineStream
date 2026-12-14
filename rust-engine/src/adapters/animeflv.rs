@@ -336,7 +336,14 @@ pub fn extract(url: &Url, html: &str) -> ExtractionResult {
                 continue;
             }
 
-            let group = format_day_group_from_url(&href);
+            let is_homepage = url.path() == "/" || url.path().is_empty();
+            let group = format_day_group_from_url(&href).or_else(|| {
+                if is_homepage && href.contains("/anime/") {
+                    Some("Últimos animes agregados".to_string())
+                } else {
+                    None
+                }
+            });
             let card_kind = if href.contains("/anime/") {
                 Some("Anime".to_string())
             } else {
