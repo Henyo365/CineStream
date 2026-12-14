@@ -1,5 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
+import { File, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -85,15 +87,16 @@ export function SettingsModal({
     }
   }, [visible, currentUrl, currentPin]);
 
-  const handleExportBackup = async () => {
+  const handleExportBackup = async (asFile = false) => {
     try {
       const json = await exportLibraryBackup(vaultUnlocked);
+      const fileName = `cinestream-backup-${new Date().toISOString().slice(0, 10)}.json`;
       if (Platform.OS === 'web' && typeof globalThis.document !== 'undefined') {
         const blob = new Blob([json], { type: 'application/json' });
         const dlUrl = URL.createObjectURL(blob);
         const a = globalThis.document.createElement('a');
         a.href = dlUrl;
-        a.download = `cinestream-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        a.download = fileName;
         globalThis.document.body.appendChild(a);
         a.click();
         setTimeout(() => {
@@ -101,6 +104,19 @@ export function SettingsModal({
           a.remove();
         }, 1200);
         setBackupMsg('Respaldo descargado (.json).');
+      } else if (asFile) {
+        const destFile = new File(Paths.cache, fileName);
+        destFile.write(json);
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(destFile.uri, {
+            mimeType: 'application/json',
+            dialogTitle: fileName,
+          });
+          setBackupMsg('Archivo .json listo para compartir o guardar.');
+        } else {
+          await Clipboard.setStringAsync(json);
+          setBackupMsg('Respaldo copiado al portapapeles.');
+        }
       } else {
         await Clipboard.setStringAsync(json);
         setBackupMsg('Respaldo copiado al portapapeles.');
@@ -495,13 +511,26 @@ export function SettingsModal({
                 <View style={styles.backupBtnRow}>
                   <TouchableOpacity
                     style={styles.backupActionBtn}
-                    onPress={() => void handleExportBackup()}
+                    onPress={() => void handleExportBackup(Platform.OS !== 'web')}
                   >
-                    <Ionicons name="download-outline" size={15} color="#e0e7ff" />
+                    <Ionicons
+                      name={Platform.OS === 'web' ? 'download-outline' : 'share-outline'}
+                      size={15}
+                      color="#e0e7ff"
+                    />
                     <Text style={styles.backupActionText}>
-                      {Platform.OS === 'web' ? 'Exportar .json' : 'Copiar JSON'}
+                      {Platform.OS === 'web' ? 'Exportar .json' : 'Exportar .json'}
                     </Text>
                   </TouchableOpacity>
+                  {Platform.OS !== 'web' && (
+                    <TouchableOpacity
+                      style={styles.backupActionBtn}
+                      onPress={() => void handleExportBackup(false)}
+                    >
+                      <Ionicons name="copy-outline" size={15} color="#e0e7ff" />
+                      <Text style={styles.backupActionText}>Copiar JSON</Text>
+                    </TouchableOpacity>
+                  )}
                   {Platform.OS === 'web' ? (
                     <TouchableOpacity
                       style={styles.backupActionBtn}
@@ -615,10 +644,12 @@ const styles = StyleSheet.create({
   },
   backupBtnRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   backupActionBtn: {
     flex: 1,
+    minWidth: '45%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',

@@ -374,6 +374,22 @@ function MainScreen() {
     const next = order[(order.indexOf(gridDensity) + 1) % order.length];
     setGridDensity(next);
     void saveGridDensity(next);
+    if (!isWebDesktopBar) {
+      const cols =
+        windowWidth < 680
+          ? next === 'compact'
+            ? 4
+            : next === 'large'
+              ? 2
+              : 3
+          : next === 'compact'
+            ? 5
+            : next === 'large'
+              ? 3
+              : 4;
+      const label = next === 'compact' ? 'Compacta' : next === 'large' ? 'Amplia' : 'Normal';
+      showDownloadToast(`Cuadrícula ${label} (${cols} columnas)`);
+    }
   };
 
   const handleReloadLibraryFromBackup = async () => {
@@ -1746,7 +1762,6 @@ function MainScreen() {
 
   const renderSpotlightBanner = (pages: PageLink[]) => {
     if (
-      !isWide ||
       pages.length === 0 ||
       result?.adapter === 'global-search' ||
       navStack.length > 0 ||
@@ -1767,9 +1782,10 @@ function MainScreen() {
     );
     const isMangaFeatured = isMangaContext(featured.url, result?.adapter);
     const isFeaturedFav = favorites.some((f) => f.url === featured.url);
+    const compactHero = !isWide;
 
     return (
-      <View style={styles.spotlightCard}>
+      <View style={[styles.spotlightCard, compactHero && styles.spotlightCardMobile]}>
         {thumbSource && (
           <Image
             source={thumbSource}
@@ -1779,30 +1795,39 @@ function MainScreen() {
           />
         )}
         <View style={styles.spotlightScrim} />
-        <View style={styles.spotlightContent}>
+        <View style={[styles.spotlightContent, compactHero && styles.spotlightContentMobile]}>
           {thumbSource && (
-            <Image source={thumbSource} style={styles.spotlightPoster} resizeMode="cover" />
+            <Image
+              source={thumbSource}
+              style={[styles.spotlightPoster, compactHero && styles.spotlightPosterMobile]}
+              resizeMode="cover"
+            />
           )}
-          <View style={styles.spotlightInfo}>
+          <View style={[styles.spotlightInfo, compactHero && styles.spotlightInfoMobile]}>
             <View style={styles.spotlightBadgeRow}>
               <View style={[styles.spotlightSourceTag, { borderColor: activeSource.color }]}>
                 <View style={[styles.spotlightSourceDot, { backgroundColor: activeSource.color }]} />
-                <Text style={styles.spotlightSourceTagText}>
-                  Destacado en {activeSource.name}
+                <Text style={styles.spotlightSourceTagText} numberOfLines={1}>
+                  {compactHero ? activeSource.name : `Destacado en ${activeSource.name}`}
                 </Text>
               </View>
               {featured.subtitle ? (
                 <View style={styles.spotlightSubBadge}>
-                  <Text style={styles.spotlightSubBadgeText}>{featured.subtitle}</Text>
+                  <Text style={styles.spotlightSubBadgeText} numberOfLines={1}>
+                    {featured.subtitle}
+                  </Text>
                 </View>
               ) : null}
             </View>
-            <Text style={styles.spotlightTitle} numberOfLines={2}>
+            <Text
+              style={[styles.spotlightTitle, compactHero && styles.spotlightTitleMobile]}
+              numberOfLines={2}
+            >
               {featured.title}
             </Text>
-            <View style={styles.spotlightActions}>
+            <View style={[styles.spotlightActions, compactHero && styles.spotlightActionsMobile]}>
               <TouchableOpacity
-                style={styles.spotlightPrimaryBtn}
+                style={[styles.spotlightPrimaryBtn, compactHero && styles.spotlightPrimaryBtnMobile]}
                 onPress={() => {
                   if (isMangaFeatured) {
                     void openMangaForLink(featured);
@@ -1811,20 +1836,26 @@ function MainScreen() {
                   }
                 }}
               >
-                <Ionicons name={isMangaFeatured ? 'book' : 'play'} size={15} color="#ffffff" />
+                <Ionicons name={isMangaFeatured ? 'book' : 'play'} size={14} color="#ffffff" />
                 <Text style={styles.spotlightPrimaryText}>
-                  {isMangaFeatured ? 'Leer ahora' : 'Ver ahora'}
+                  {isMangaFeatured ? 'Leer' : 'Ver'}
                 </Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={styles.spotlightSecondaryBtn}
+                style={[
+                  styles.spotlightSecondaryBtn,
+                  compactHero && styles.spotlightSecondaryBtnMobile,
+                ]}
                 onPress={() => void openInfoForLink(featured)}
               >
-                <Ionicons name="information-circle-outline" size={16} color="#e2e8f0" />
+                <Ionicons name="information-circle-outline" size={15} color="#e2e8f0" />
                 <Text style={styles.spotlightSecondaryText}>Detalles</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={styles.spotlightSecondaryBtn}
+                style={[
+                  styles.spotlightSecondaryBtn,
+                  compactHero && styles.spotlightIconOnlyBtnMobile,
+                ]}
                 onPress={() =>
                   void toggleFavorite({
                     url: featured.url,
@@ -1834,15 +1865,18 @@ function MainScreen() {
                     counts: { videos: 0, images: 0, pdfs: 0 },
                   }).then(setFavorites)
                 }
+                accessibilityLabel={isFeaturedFav ? 'Quitar de Favoritos' : 'Añadir a Mi Lista'}
               >
                 <Ionicons
                   name={isFeaturedFav ? 'heart' : 'heart-outline'}
-                  size={16}
+                  size={15}
                   color={isFeaturedFav ? '#f43f5e' : '#e2e8f0'}
                 />
-                <Text style={styles.spotlightSecondaryText}>
-                  {isFeaturedFav ? 'En Favoritos' : 'Mi Lista'}
-                </Text>
+                {!compactHero && (
+                  <Text style={styles.spotlightSecondaryText}>
+                    {isFeaturedFav ? 'En Favoritos' : 'Mi Lista'}
+                  </Text>
+                )}
               </TouchableOpacity>
               {candidates.length > 1 && (
                 <TouchableOpacity
@@ -2263,46 +2297,111 @@ function MainScreen() {
                     {isWide && <Text style={styles.searchGoBtnText}>Buscar</Text>}
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={styles.globalSearchBtn}
-                    onPress={() => void handleGlobalSearch()}
-                    accessibilityRole="button"
-                    accessibilityLabel="Buscar en todas las fuentes"
-                  >
-                    <Ionicons name="sparkles-outline" size={15} color="#e0e7ff" />
-                    <Text style={styles.globalSearchText}>Todas</Text>
-                  </TouchableOpacity>
+                  {isWide && (
+                    <>
+                      <TouchableOpacity
+                        style={styles.globalSearchBtn}
+                        onPress={() => void handleGlobalSearch()}
+                        accessibilityRole="button"
+                        accessibilityLabel="Buscar en todas las fuentes"
+                      >
+                        <Ionicons name="sparkles-outline" size={15} color="#e0e7ff" />
+                        <Text style={styles.globalSearchText}>Todas</Text>
+                      </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={[
-                      styles.filterToggleBtn,
-                      (filtersOpen || activeFilterCount > 0) && styles.filterToggleBtnActive,
-                    ]}
-                    onPress={() => setFiltersOpen((v) => !v)}
-                    accessibilityRole="button"
-                    accessibilityLabel="Abrir filtros avanzados"
-                    accessibilityState={{ expanded: filtersOpen }}
-                  >
-                    <Ionicons
-                      name="options-outline"
-                      size={16}
-                      color={filtersOpen || activeFilterCount > 0 ? '#ffffff' : '#c4b5fd'}
-                    />
-                    <Text
-                      style={[
-                        styles.filterToggleText,
-                        (filtersOpen || activeFilterCount > 0) && styles.filterToggleTextActive,
-                      ]}
-                    >
-                      Filtros
-                    </Text>
-                    {activeFilterCount > 0 && (
-                      <View style={styles.filterCountPill}>
-                        <Text style={styles.filterCountPillText}>{activeFilterCount}</Text>
-                      </View>
-                    )}
-                  </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[
+                          styles.filterToggleBtn,
+                          (filtersOpen || activeFilterCount > 0) && styles.filterToggleBtnActive,
+                        ]}
+                        onPress={() => setFiltersOpen((v) => !v)}
+                        accessibilityRole="button"
+                        accessibilityLabel="Abrir filtros avanzados"
+                        accessibilityState={{ expanded: filtersOpen }}
+                      >
+                        <Ionicons
+                          name="options-outline"
+                          size={16}
+                          color={filtersOpen || activeFilterCount > 0 ? '#ffffff' : '#c4b5fd'}
+                        />
+                        <Text
+                          style={[
+                            styles.filterToggleText,
+                            (filtersOpen || activeFilterCount > 0) && styles.filterToggleTextActive,
+                          ]}
+                        >
+                          Filtros
+                        </Text>
+                        {activeFilterCount > 0 && (
+                          <View style={styles.filterCountPill}>
+                            <Text style={styles.filterCountPillText}>{activeFilterCount}</Text>
+                          </View>
+                        )}
+                      </TouchableOpacity>
+                    </>
+                  )}
                 </View>
+
+                {/* Mobile 2nd Command Row: full-comfort Global Search + Native Filters + Quick Paste */}
+                {!isWide && (
+                  <View style={styles.mobileSearchActionsRow}>
+                    <TouchableOpacity
+                      style={[styles.globalSearchBtn, styles.mobileSearchActionBtn]}
+                      onPress={() => void handleGlobalSearch()}
+                      accessibilityRole="button"
+                      accessibilityLabel="Buscar en todas las fuentes"
+                    >
+                      <Ionicons name="sparkles-outline" size={14} color="#e0e7ff" />
+                      <Text style={styles.globalSearchText}>Buscar en Todas</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[
+                        styles.filterToggleBtn,
+                        styles.mobileSearchActionBtn,
+                        (filtersOpen || activeFilterCount > 0) && styles.filterToggleBtnActive,
+                      ]}
+                      onPress={() => setFiltersOpen((v) => !v)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Abrir filtros avanzados"
+                      accessibilityState={{ expanded: filtersOpen }}
+                    >
+                      <Ionicons
+                        name="options-outline"
+                        size={15}
+                        color={filtersOpen || activeFilterCount > 0 ? '#ffffff' : '#c4b5fd'}
+                      />
+                      <Text
+                        style={[
+                          styles.filterToggleText,
+                          (filtersOpen || activeFilterCount > 0) && styles.filterToggleTextActive,
+                        ]}
+                      >
+                        Filtros
+                      </Text>
+                      {activeFilterCount > 0 && (
+                        <View style={styles.filterCountPill}>
+                          <Text style={styles.filterCountPillText}>{activeFilterCount}</Text>
+                        </View>
+                      )}
+                    </TouchableOpacity>
+
+                    {searchInput.length === 0 && (
+                      <TouchableOpacity
+                        style={styles.mobilePasteQuickBtn}
+                        onPress={() =>
+                          void Clipboard.getStringAsync().then((txt) => {
+                            if (txt?.trim()) setSearchInput(txt.trim());
+                          })
+                        }
+                        accessibilityRole="button"
+                        accessibilityLabel="Pegar enlace o texto"
+                      >
+                        <Ionicons name="clipboard-outline" size={15} color="#cbd5e1" />
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                )}
 
                 {/* Native Rust Filter Panel & Active Filter Summary */}
                 <SearchFilterPanel
@@ -5841,5 +5940,63 @@ const styles = StyleSheet.create({
   mobileQuickFilterChip: {
     borderColor: 'rgba(129, 140, 248, 0.4)',
     backgroundColor: 'rgba(99, 102, 241, 0.16)',
+  },
+  mobileSearchActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  mobileSearchActionBtn: {
+    flex: 1,
+    minHeight: 36,
+    paddingVertical: 7,
+    justifyContent: 'center',
+  },
+  mobilePasteQuickBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 11,
+    backgroundColor: '#202436',
+    borderWidth: 1,
+    borderColor: '#343a56',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  spotlightCardMobile: {
+    minHeight: 126,
+    borderRadius: 14,
+    marginBottom: 10,
+    marginTop: 2,
+  },
+  spotlightContentMobile: {
+    gap: 12,
+    padding: 12,
+  },
+  spotlightPosterMobile: {
+    width: 72,
+    height: 104,
+    borderRadius: 9,
+  },
+  spotlightInfoMobile: {
+    gap: 6,
+  },
+  spotlightTitleMobile: {
+    fontSize: 15,
+    lineHeight: 20,
+  },
+  spotlightActionsMobile: {
+    gap: 6,
+  },
+  spotlightPrimaryBtnMobile: {
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+  },
+  spotlightSecondaryBtnMobile: {
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+  },
+  spotlightIconOnlyBtnMobile: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
   },
 });

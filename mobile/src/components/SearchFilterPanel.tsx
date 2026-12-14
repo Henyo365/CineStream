@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React from 'react';
 import {
   ActivityIndicator,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -138,10 +139,15 @@ export function SearchFilterPanel({
           {loading && !schema ? (
             <View style={styles.loadingRow}>
               <ActivityIndicator size="small" color={accentColor} />
-              <Text style={styles.loadingText}>Cargando filtros del motor Rust...</Text>
+              <Text style={styles.loadingText}>Cargando filtros nativos...</Text>
             </View>
           ) : schema && schema.groups.length > 0 ? (
-            <View style={styles.groupsList}>
+            <ScrollView
+              style={styles.groupsScroll}
+              contentContainerStyle={styles.groupsList}
+              nestedScrollEnabled
+              showsVerticalScrollIndicator
+            >
               {schema.groups.map((grp) => {
                 const key = grp.key as keyof CatalogFilterValues;
                 const current = values[key];
@@ -204,7 +210,7 @@ export function SearchFilterPanel({
                   </View>
                 );
               })}
-            </View>
+            </ScrollView>
           ) : (
             <Text style={styles.loadingText}>
               Esta fuente no expone filtros adicionales. Usa la barra de búsqueda superior.
@@ -213,7 +219,7 @@ export function SearchFilterPanel({
 
           <View style={styles.panelFooter}>
             <Text style={styles.footerHint}>
-              Los filtros se procesan en el motor Rust con las rutas nativas del sitio.
+              Combina género, tipo, estado, año y orden usando las rutas nativas del sitio.
             </Text>
             <TouchableOpacity
               style={[styles.applyBtn, { backgroundColor: '#4f46e5' }]}
@@ -338,6 +344,9 @@ const styles = StyleSheet.create({
   loadingText: {
     color: '#94a3b8',
     fontSize: 12.5,
+  },
+  groupsScroll: {
+    maxHeight: Platform.OS === 'web' ? 320 : 250,
   },
   groupsList: {
     gap: 9,
