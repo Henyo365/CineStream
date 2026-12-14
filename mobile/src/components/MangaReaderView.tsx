@@ -13,17 +13,31 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView, type WebViewMessageEvent } from 'react-native-webview';
-import { buildProxyUrl } from '../services/api';
+import { buildProxyUrl, isStandaloneBackend } from '../services/api';
 import type { MediaItem, PageLink } from '../types';
+
+const MOBILE_READER_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+function inferOriginSafe(raw?: string): string {
+  if (!raw) return 'https://www.leercapitulo.co/';
+  try {
+    return `${new URL(raw).origin}/`;
+  } catch {
+    return 'https://www.leercapitulo.co/';
+  }
+}
 
 function MangaPageWebImage({
   uri,
   maxWidth,
   index,
+  nightMode,
 }: {
   uri: string;
   maxWidth: number;
   index: number;
+  nightMode: boolean;
 }) {
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -67,6 +81,8 @@ function MangaPageWebImage({
             width: '100%',
             height: 'auto',
             display: 'block',
+            filter: nightMode ? 'brightness(0.75) contrast(0.95) sepia(0.14)' : 'none',
+            transition: 'filter 0.2s ease',
           },
         })
       )}
@@ -92,7 +108,10 @@ function buildMobileReaderHtml(imageUrls: string[]): string {
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html, body { background: #09090b; width: 100%; overflow-x: hidden; color: #cbd5e1; font-family: system-ui, -apple-system, sans-serif; }
     .page { width: 100%; min-height: 120px; position: relative; background: #09090b; }
-    img { width: 100%; height: auto; display: block; image-rendering: auto; }
+    img { width: 100%; height: auto; display: block; image-rendering: auto; transition: filter 0.2s ease; }
+    body.night { background: #050507; }
+    body.night .page { background: #050507; }
+    body.night img { filter: brightness(0.74) contrast(0.95) sepia(0.14); }
     .retry-box { padding: 48px 16px; text-align: center; background: #13151d; border-bottom: 1px solid #272a38; }
     .retry-btn { margin-top: 10px; padding: 8px 16px; background: #6366f1; color: #fff; border: none; border-radius: 10px; font-weight: 700; font-size: 13px; }
   </style>
@@ -205,8 +224,25 @@ export function MangaReaderView({
   const [widthIdx, setWidthIdx] = useState(1);
   const [chromeVisible, setChromeVisible] = useState(true);
   const [chapterModalOpen, setChapterModalOpen] = useState(false);
+  const [nightMode, setNightMode] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [scrollPercent, setScrollPercent] = useState(0);
+
+  const standalone = isStandaloneBackend(backendUrl);
+  const webViewBaseUrl = useMemo(() => {
+    if (!standalone) return backendUrl;
+    if (referer) return inferOriginSafe(referer);
+    if (images[0]?.url) return inferOriginSafe(images[0].url);
+    return 'https://www.leercapitulo.co/';
+  }, [standalone, backendUrl, referer, images]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web') {
+      webViewRef.current?.injectJavaScript(
+        `document.body && document.body.classList.toggle('night', ${nightMode ? 'true' : 'false'}); true;`,
+      );
+    }
+  }, [nightMode]);
 
   const readerWidth =
     Platform.OS === 'web' ? Math.min(width, WIDTH_PRESETS[widthIdx]) : width;
@@ -289,6 +325,17 @@ export function MangaReaderView({
               <Ionicons name="information-circle-outline" size={21} color="#cbd5e1" />
             </TouchableOpacity>
           )}
+          <TouchableOpacity
+            onPress={() => setNightMode((v) => !v)}
+            style={styles.infoIconBtn}
+            accessibilityLabel="Modo noche"
+          >
+            <Ionicons
+              name={nightMode ? 'moon' : 'moon-outline'}
+              size={20}
+              color={nightMode ? '#fbbf24' : '#cbd5e1'}
+            />
+          </TouchableOpacity>
           {Platform.OS === 'web' && (
             <View style={styles.zoomGroup}>
               <TouchableOpacity
@@ -334,7 +381,12 @@ export function MangaReaderView({
           }}
           scrollEventThrottle={150}
           renderItem={({ item: uri, index }) => (
-            <MangaPageWebImage uri={uri} maxWidth={readerWidth} index={index} />
+            <MangaPageWebImage
+              uri={uri}
+              maxWidth={readerWidth}
+              index={index}
+              nightMode={nightMode}
+            />
           )}
           ListFooterComponent={
             <View style={[styles.footerNav, { width: readerWidth }]}>
@@ -361,11 +413,19 @@ export function MangaReaderView({
         <View style={styles.mobileReaderBody}>
           <WebView
             ref={webViewRef}
-            source={{ html: mobileHtml, baseUrl: backendUrl }}
+            source={{ html: mobileHtml, baseUrl: webViewBaseUrl }}
+            userAgent={MOBILE_READER_UA}
             style={styles.mobileWebView}
             originWhitelist={['*']}
             scalesPageToFit
             bounces={false}
+            onLoadEnd={() => {
+              if (nightMode) {
+                webViewRef.current?.injectJavaScript(
+                  `document.body && document.body.classList.add('night'); true;`,
+                );
+              }
+            }}
             onMessage={handleWebViewMessage}
           />
           {!chromeVisible && (

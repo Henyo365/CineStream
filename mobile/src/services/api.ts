@@ -1,9 +1,22 @@
-import { Platform } from 'react-native';
+import { Platform, type ImageSourcePropType } from 'react-native';
+import {
+  getLocalFilterSchema,
+  runLocalBrowseOrSearch,
+} from '../engine/localCatalog';
+import { fetchAndExtractLocal } from '../engine/localExtractor';
+import {
+  buildDirectMediaHeaders,
+  resolveVideoBatchLocal,
+  resolveVideoUrlLocal,
+} from '../engine/localVideoResolver';
 import type {
   CatalogFilterValues,
   ExtractionResult,
   SourceFilterSchema,
 } from '../types';
+import { isStandaloneBackend } from './storage';
+
+export { buildDirectMediaHeaders, isStandaloneBackend };
 
 const DEFAULT_TIMEOUT_MS = 22_000;
 const HEALTH_TIMEOUT_MS = 7_000;
@@ -68,6 +81,9 @@ export function buildProxyUrl(
   referer?: string,
   pin?: string,
 ): string {
+  if (isStandaloneBackend(backendUrl)) {
+    return targetUrl;
+  }
   const base = normalizeBackendUrl(backendUrl);
   const params = new URLSearchParams({ url: targetUrl });
   if (referer) {
@@ -77,6 +93,27 @@ export function buildProxyUrl(
     params.set('pin', pin);
   }
   return `${base}/api/proxy?${params.toString()}`;
+}
+
+export function buildImageSource(
+  backendUrl: string,
+  targetUrl: string | undefined,
+  referer?: string,
+  pin?: string,
+): ImageSourcePropType | undefined {
+  if (!targetUrl) return undefined;
+  if (targetUrl.startsWith('file://')) {
+    return { uri: targetUrl };
+  }
+  if (isStandaloneBackend(backendUrl)) {
+    return {
+      uri: targetUrl,
+      headers: buildDirectMediaHeaders(targetUrl, referer),
+    };
+  }
+  return {
+    uri: buildProxyUrl(backendUrl, targetUrl, referer, pin),
+  };
 }
 
 export interface BackendHealthResult {
@@ -93,6 +130,16 @@ export async function checkBackendHealth(
   backendUrl: string,
   pin?: string,
 ): Promise<BackendHealthResult> {
+  if (isStandaloneBackend(backendUrl)) {
+    return {
+      ok: true,
+      engine: 'local',
+      requiresPin: false,
+      pinValid: true,
+      latencyMs: 1,
+      version: '2.4.0',
+    };
+  }
   const start = Date.now();
   try {
     const base = normalizeBackendUrl(backendUrl);
@@ -189,8 +236,12 @@ export async function extractMediaFromUrl(
   targetUrl: string,
   opts?: { refresh?: boolean; pin?: string },
 ): Promise<ExtractionResult> {
-  const base = normalizeBackendUrl(backendUrl);
   const cleanUrl = targetUrl.trim();
+  if (isStandaloneBackend(backendUrl)) {
+    return fetchAndExtractLocal(cleanUrl, { refresh: opts?.refresh });
+  }
+
+  const base = normalizeBackendUrl(backendUrl);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (opts?.pin) headers['x-access-pin'] = opts.pin;
 
@@ -198,28 +249,43 @@ export async function extractMediaFromUrl(
     try {
       return await extractViaDeviceFetch(base, cleanUrl, headers);
     } catch {
-      // Fall back to backend extraction if direct fetch fails
+      // Fall back to local extraction on native if backend is unreachable
+      if (Platform.OS !== 'web') {
+        try {
+          return await fetchAndExtractLocal(cleanUrl, { refresh: opts?.refresh });
+        } catch {
+          // fall through to backend
+        }
+      }
     }
   }
 
-  const res = await fetchWithTimeout(`${base}/api/extract`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ url: cleanUrl, refresh: Boolean(opts?.refresh) }),
-  });
+  try {
+    const res = await fetchWithTimeout(`${base}/api/extract`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ url: cleanUrl, refresh: Boolean(opts?.refresh) }),
+    });
 
-  const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
-  if (!res.ok || !data) {
-    const errMsg = data?.error || `Error del servidor (${res.status})`;
-    if (Platform.OS !== 'web' && /\b(403|503)\b/.test(errMsg)) {
-      const host = getHostnameSafe(cleanUrl);
-      if (host) clientDirectHosts.add(host);
-      return extractViaDeviceFetch(base, cleanUrl, headers);
+    const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
+    if (!res.ok || !data) {
+      const errMsg = data?.error || `Error del servidor (${res.status})`;
+      if (Platform.OS !== 'web' && /\b(403|503)\b/.test(errMsg)) {
+        const host = getHostnameSafe(cleanUrl);
+        if (host) clientDirectHosts.add(host);
+        return extractViaDeviceFetch(base, cleanUrl, headers);
+      }
+      throw new Error(errMsg);
     }
-    throw new Error(errMsg);
-  }
 
-  return data;
+    return data;
+  } catch (err) {
+    // Graceful automatic on-device resilience on mobile if external server is offline
+    if (Platform.OS !== 'web') {
+      return fetchAndExtractLocal(cleanUrl, { refresh: opts?.refresh });
+    }
+    throw err;
+  }
 }
 
 export type SearchSourceFilter =
@@ -235,6 +301,9 @@ export async function fetchFilterSchema(
   source: SearchSourceFilter = 'all',
   pin?: string,
 ): Promise<SourceFilterSchema | null> {
+  if (isStandaloneBackend(backendUrl)) {
+    return getLocalFilterSchema(source);
+  }
   const base = normalizeBackendUrl(backendUrl);
   const headers: Record<string, string> = {};
   if (pin) headers['x-access-pin'] = pin;
@@ -245,10 +314,10 @@ export async function fetchFilterSchema(
       { method: 'GET', headers },
       10_000,
     );
-    if (!res.ok) return null;
-    return await parseJsonSafe<SourceFilterSchema>(res);
+    if (!res.ok) return getLocalFilterSchema(source);
+    return (await parseJsonSafe<SourceFilterSchema>(res)) || getLocalFilterSchema(source);
   } catch {
-    return null;
+    return getLocalFilterSchema(source);
   }
 }
 
@@ -308,6 +377,13 @@ export async function browseCatalogWithFilters(
     pin?: string;
   },
 ): Promise<ExtractionResult> {
+  if (isStandaloneBackend(backendUrl)) {
+    return runLocalBrowseOrSearch({
+      source: opts.source,
+      query: opts.query,
+      filters: opts.filters,
+    });
+  }
   const base = normalizeBackendUrl(backendUrl);
   const headers: Record<string, string> = {};
   if (opts.pin) headers['x-access-pin'] = opts.pin;
@@ -330,16 +406,27 @@ export async function browseCatalogWithFilters(
   }
 
   const params = buildFilterSearchParams(opts.query, opts.source, opts.filters);
-  const res = await fetchWithTimeout(
-    `${base}/api/browse?${params.toString()}`,
-    { method: 'GET', headers },
-    25_000,
-  );
-  const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
-  if (!res.ok || !data) {
-    throw new Error(data?.error || `Error aplicando filtros (${res.status})`);
+  try {
+    const res = await fetchWithTimeout(
+      `${base}/api/browse?${params.toString()}`,
+      { method: 'GET', headers },
+      25_000,
+    );
+    const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
+    if (!res.ok || !data) {
+      throw new Error(data?.error || `Error aplicando filtros (${res.status})`);
+    }
+    return data;
+  } catch (err) {
+    if (Platform.OS !== 'web') {
+      return runLocalBrowseOrSearch({
+        source: opts.source,
+        query: opts.query,
+        filters: opts.filters,
+      });
+    }
+    throw err;
   }
-  return data;
 }
 
 export async function globalSearchMedia(
@@ -349,6 +436,13 @@ export async function globalSearchMedia(
   source: SearchSourceFilter = 'all',
   filters?: CatalogFilterValues,
 ): Promise<ExtractionResult> {
+  if (isStandaloneBackend(backendUrl)) {
+    return runLocalBrowseOrSearch({
+      source,
+      query,
+      filters,
+    });
+  }
   const base = normalizeBackendUrl(backendUrl);
   const headers: Record<string, string> = {};
   if (pin) headers['x-access-pin'] = pin;
@@ -365,38 +459,49 @@ export async function globalSearchMedia(
       ).catch(() => null)
     : Promise.resolve(null);
 
-  const [res, jkExtra] = await Promise.all([
-    fetchWithTimeout(
-      `${base}/api/search?${params.toString()}`,
-      {
-        method: 'GET',
-        headers,
-      },
-      25_000,
-    ),
-    jkSearchPromise,
-  ]);
+  try {
+    const [res, jkExtra] = await Promise.all([
+      fetchWithTimeout(
+        `${base}/api/search?${params.toString()}`,
+        {
+          method: 'GET',
+          headers,
+        },
+        25_000,
+      ),
+      jkSearchPromise,
+    ]);
 
-  const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
-  if (!res.ok || !data) {
-    throw new Error(data?.error || `Error en búsqueda (${res.status})`);
-  }
-
-  if (jkExtra && (jkExtra.pages?.length ?? 0) > 0) {
-    const existingUrls = new Set((data.pages ?? []).map((p) => p.url));
-    const extraPages = (jkExtra.pages ?? [])
-      .filter((p) => !existingUrls.has(p.url))
-      .map((p) => ({
-        ...p,
-        source: 'JKAnime',
-        subtitle: p.subtitle ? `JKAnime • ${p.subtitle}` : 'JKAnime',
-      }));
-    if (extraPages.length > 0) {
-      data.pages = [...(data.pages ?? []), ...extraPages];
+    const data = await parseJsonSafe<ExtractionResult & { error?: string }>(res);
+    if (!res.ok || !data) {
+      throw new Error(data?.error || `Error en búsqueda (${res.status})`);
     }
-  }
 
-  return data;
+    if (jkExtra && (jkExtra.pages?.length ?? 0) > 0) {
+      const existingUrls = new Set((data.pages ?? []).map((p) => p.url));
+      const extraPages = (jkExtra.pages ?? [])
+        .filter((p) => !existingUrls.has(p.url))
+        .map((p) => ({
+          ...p,
+          source: 'JKAnime',
+          subtitle: p.subtitle ? `JKAnime • ${p.subtitle}` : 'JKAnime',
+        }));
+      if (extraPages.length > 0) {
+        data.pages = [...(data.pages ?? []), ...extraPages];
+      }
+    }
+
+    return data;
+  } catch (err) {
+    if (Platform.OS !== 'web') {
+      return runLocalBrowseOrSearch({
+        source,
+        query,
+        filters,
+      });
+    }
+    throw err;
+  }
 }
 
 export interface SubtitleOption {
@@ -504,6 +609,9 @@ export async function resolveVideoUrl(
   refresh = false,
 ): Promise<ResolvedVideoResponse> {
   const cleanTarget = targetUrl.trim();
+  if (isStandaloneBackend(backendUrl)) {
+    return resolveVideoUrlLocal(cleanTarget, 0, refresh);
+  }
   const deviceJk = await resolveJkPlayerOnDevice(backendUrl, cleanTarget, pin);
   if (deviceJk) return deviceJk;
 
@@ -520,11 +628,17 @@ export async function resolveVideoUrl(
       18_000,
     );
     if (!res.ok) {
+      if (Platform.OS !== 'web') {
+        return resolveVideoUrlLocal(cleanTarget, 0, refresh);
+      }
       return { streamUrl: targetUrl, isEmbed: true };
     }
     const data = await parseJsonSafe<ResolvedVideoResponse>(res);
     return data ?? { streamUrl: targetUrl, isEmbed: true };
   } catch {
+    if (Platform.OS !== 'web') {
+      return resolveVideoUrlLocal(cleanTarget, 0, refresh);
+    }
     return { streamUrl: targetUrl, isEmbed: true };
   }
 }
@@ -535,6 +649,9 @@ export async function resolveVideoBatch(
   pin?: string,
 ): Promise<Record<string, ResolvedVideoResponse>> {
   if (urls.length === 0) return {};
+  if (isStandaloneBackend(backendUrl)) {
+    return resolveVideoBatchLocal(urls);
+  }
   const limited = urls.slice(0, 10);
   const jkUrls =
     Platform.OS !== 'web'
@@ -559,11 +676,13 @@ export async function resolveVideoBatch(
         },
         12_000,
       );
-      if (!res.ok) return {};
+      if (!res.ok) {
+        return Platform.OS !== 'web' ? resolveVideoBatchLocal(backendUrls) : {};
+      }
       const data = await parseJsonSafe<{ results?: Record<string, ResolvedVideoResponse> }>(res);
       return data?.results ?? {};
     } catch {
-      return {};
+      return Platform.OS !== 'web' ? resolveVideoBatchLocal(backendUrls) : {};
     }
   })();
 

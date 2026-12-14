@@ -13,6 +13,15 @@ const ACCESS_PIN_KEY = '@youanime/access_pin';
 const RECENT_SEARCHES_KEY = '@youanime/recent_searches';
 const GRID_DENSITY_KEY = '@youanime/grid_density';
 
+export const STANDALONE_BACKEND_URL = 'local';
+const LEGACY_PLACEHOLDER_URL = 'http://192.168.1.100:3001';
+
+export function isStandaloneBackend(url?: string | null): boolean {
+  if (Platform.OS === 'web') return false;
+  const clean = (url ?? '').trim().toLowerCase();
+  return !clean || clean === STANDALONE_BACKEND_URL || clean === 'direct';
+}
+
 export function getDesktopEmbeddedBackendUrl(): string | null {
   if (Platform.OS !== 'web' || typeof globalThis.window === 'undefined') return null;
   const w = globalThis.window as unknown as {
@@ -48,7 +57,8 @@ function resolveDefaultBackendUrl(): string {
     }
     return 'http://localhost:3001';
   }
-  return 'http://192.168.1.100:3001';
+  // On Android / iOS, run 100% standalone on-device by default (zero server URL required!)
+  return STANDALONE_BACKEND_URL;
 }
 
 export const DEFAULT_BACKEND_URL = resolveDefaultBackendUrl();
@@ -69,6 +79,13 @@ export async function loadBackendUrl(): Promise<string> {
     if (!saved || /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(saved)) {
       return desktopUrl;
     }
+  }
+  if (Platform.OS !== 'web') {
+    const trimmed = (saved ?? '').trim();
+    if (!trimmed || trimmed === LEGACY_PLACEHOLDER_URL) {
+      return STANDALONE_BACKEND_URL;
+    }
+    return trimmed;
   }
   return saved || DEFAULT_BACKEND_URL;
 }

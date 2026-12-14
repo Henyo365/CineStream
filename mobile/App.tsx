@@ -15,6 +15,7 @@ import {
   Platform,
   RefreshControl,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -30,11 +31,12 @@ import { ServerPickerModal } from './src/components/ServerPickerModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import {
   browseCatalogWithFilters,
-  buildProxyUrl,
+  buildImageSource,
   checkBackendHealth,
   extractMediaFromUrl,
   fetchFilterSchema,
   globalSearchMedia,
+  isStandaloneBackend,
   resolveVideoBatch,
   type ResolvedVideoResponse,
   type SearchSourceFilter,
@@ -1549,9 +1551,7 @@ function MainScreen() {
       result?.metadata.sourceUrl?.startsWith('browse://')
         ? item.url
         : result?.metadata.sourceUrl;
-    const thumbUri = item.thumbnail
-      ? buildProxyUrl(backendUrl, item.thumbnail, refererForThumb, accessPin)
-      : undefined;
+    const thumbSource = buildImageSource(backendUrl, item.thumbnail, refererForThumb, accessPin);
     const mangaCard = isMangaContext(item.url, result?.adapter);
     const webCardProps =
       Platform.OS === 'web'
@@ -1568,8 +1568,8 @@ function MainScreen() {
         {...webCardProps}
       >
         <View style={styles.posterMediaWrap}>
-          {thumbUri ? (
-            <Image source={{ uri: thumbUri }} style={styles.posterImg} resizeMode="cover" />
+          {thumbSource ? (
+            <Image source={thumbSource} style={styles.posterImg} resizeMode="cover" />
           ) : (
             <View style={[styles.posterImg, styles.posterPlaceholder]}>
               <Ionicons
@@ -1759,17 +1759,20 @@ function MainScreen() {
     if (candidates.length === 0) return null;
     const safeIdx = spotlightIdx % candidates.length;
     const featured = candidates[safeIdx];
-    const thumbUri = featured.thumbnail
-      ? buildProxyUrl(backendUrl, featured.thumbnail, result?.metadata.sourceUrl, accessPin)
-      : undefined;
+    const thumbSource = buildImageSource(
+      backendUrl,
+      featured.thumbnail,
+      result?.metadata.sourceUrl,
+      accessPin,
+    );
     const isMangaFeatured = isMangaContext(featured.url, result?.adapter);
     const isFeaturedFav = favorites.some((f) => f.url === featured.url);
 
     return (
       <View style={styles.spotlightCard}>
-        {thumbUri && (
+        {thumbSource && (
           <Image
-            source={{ uri: thumbUri }}
+            source={thumbSource}
             style={styles.spotlightBackdrop}
             blurRadius={20}
             resizeMode="cover"
@@ -1777,8 +1780,8 @@ function MainScreen() {
         )}
         <View style={styles.spotlightScrim} />
         <View style={styles.spotlightContent}>
-          {thumbUri && (
-            <Image source={{ uri: thumbUri }} style={styles.spotlightPoster} resizeMode="cover" />
+          {thumbSource && (
+            <Image source={thumbSource} style={styles.spotlightPoster} resizeMode="cover" />
           )}
           <View style={styles.spotlightInfo}>
             <View style={styles.spotlightBadgeRow}>
@@ -1862,6 +1865,7 @@ function MainScreen() {
     const pages = result?.pages ?? [];
     const allSources = visibleSources;
     const isGlobalSearch = result?.adapter === 'global-search';
+    const isStandalone = isStandaloneBackend(backendUrl);
     const densityLabel =
       gridDensity === 'compact' ? 'Compacta' : gridDensity === 'large' ? 'Amplia' : 'Normal';
 
@@ -1870,7 +1874,107 @@ function MainScreen() {
         {/* Unified Top Controls Shell (pixel-aligned across sources, sections, search & filters) */}
         <View style={styles.catalogControlsBand}>
           <View style={[styles.catalogControlsInner, isWide && styles.wideContainer]}>
-            {/* Row 1: Sources Switcher Rail + Mobile Actions / Desktop Density */}
+            {/* Mobile Compact Brand & Quick Actions Bar */}
+            {!isWebDesktopBar && (
+              <View style={styles.mobileBrandBar}>
+                <View style={styles.mobileBrandLeft}>
+                  <TouchableOpacity
+                    style={styles.brandBtn}
+                    onPress={() => {
+                      setNavStack([]);
+                      setCatalogFilters({});
+                      setFiltersOpen(false);
+                      void loadUrl(activeSource.url, { silentHistory: true });
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <View style={styles.brandMark}>
+                      <Ionicons name="play" size={13} color="#ffffff" />
+                    </View>
+                    <Text style={styles.mobileBrandName}>CineStream</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[
+                      styles.mobileStatusPill,
+                      isStandalone && styles.mobileStatusPillDirect,
+                    ]}
+                    onPress={() => setSettingsVisible(true)}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name={isStandalone ? 'flash' : 'server-outline'}
+                      size={11}
+                      color={
+                        isStandalone
+                          ? '#4ade80'
+                          : backendStatus === 'ok'
+                            ? '#a5b4fc'
+                            : '#f87171'
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.mobileStatusText,
+                        isStandalone && styles.mobileStatusTextDirect,
+                      ]}
+                    >
+                      {isStandalone ? 'Directo' : 'Servidor'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.headerIcons}>
+                  {vaultUnlocked && (
+                    <TouchableOpacity
+                      style={styles.headerIconBtn}
+                      onPress={() => handleToggleVault(false)}
+                    >
+                      <Ionicons name="eye-off-outline" size={18} color="#f472b6" />
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity
+                    style={styles.headerIconBtn}
+                    onPress={handleCycleGridDensity}
+                    accessibilityLabel={`Cambiar columnas (${gridColumns})`}
+                  >
+                    <Ionicons name="grid-outline" size={18} color="#a5b4fc" />
+                  </TouchableOpacity>
+                  {pages.length > 2 && (
+                    <TouchableOpacity
+                      style={styles.headerIconBtn}
+                      onPress={handleSurprisePick}
+                    >
+                      <Ionicons name="dice-outline" size={19} color="#c4b5fd" />
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity
+                    style={[styles.headerIconBtn, searchOpen && styles.headerIconBtnActive]}
+                    onPress={() => setSearchOpen((v) => !v)}
+                  >
+                    <Ionicons name="search" size={19} color={searchOpen ? '#818cf8' : '#e2e8f0'} />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.headerIconBtn}
+                    onPress={() =>
+                      void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
+                        silentHistory: true,
+                        refresh: true,
+                      })
+                    }
+                  >
+                    <Ionicons name="refresh" size={18} color="#e2e8f0" />
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.headerIconBtn}
+                    onPress={() => setSettingsVisible(true)}
+                  >
+                    <Ionicons name="settings-outline" size={18} color="#e2e8f0" />
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+
+            {/* Row 1: Sources Switcher Rail + Desktop Density */}
             <View style={styles.sourceRowTop}>
               {navStack.length > 0 && (
                 <TouchableOpacity
@@ -1932,7 +2036,7 @@ function MainScreen() {
                 })}
               </ScrollView>
 
-              {isWebDesktopBar ? (
+              {isWebDesktopBar && (
                 <TouchableOpacity
                   style={styles.densityBtn}
                   onPress={handleCycleGridDensity}
@@ -1942,52 +2046,10 @@ function MainScreen() {
                   <Ionicons name="grid-outline" size={14} color="#a5b4fc" />
                   <Text style={styles.densityBtnText}>{densityLabel}</Text>
                 </TouchableOpacity>
-              ) : (
-                <View style={styles.headerIcons}>
-                  {vaultUnlocked && (
-                    <TouchableOpacity
-                      style={styles.headerIconBtn}
-                      onPress={() => handleToggleVault(false)}
-                    >
-                      <Ionicons name="eye-off-outline" size={19} color="#f472b6" />
-                    </TouchableOpacity>
-                  )}
-                  {pages.length > 2 && (
-                    <TouchableOpacity
-                      style={styles.headerIconBtn}
-                      onPress={handleSurprisePick}
-                    >
-                      <Ionicons name="dice-outline" size={20} color="#c4b5fd" />
-                    </TouchableOpacity>
-                  )}
-                  <TouchableOpacity
-                    style={[styles.headerIconBtn, searchOpen && styles.headerIconBtnActive]}
-                    onPress={() => setSearchOpen((v) => !v)}
-                  >
-                    <Ionicons name="search" size={20} color={searchOpen ? '#818cf8' : '#e2e8f0'} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.headerIconBtn}
-                    onPress={() =>
-                      void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
-                        silentHistory: true,
-                        refresh: true,
-                      })
-                    }
-                  >
-                    <Ionicons name="refresh" size={19} color="#e2e8f0" />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.headerIconBtn}
-                    onPress={() => setSettingsVisible(true)}
-                  >
-                    <Ionicons name="settings-outline" size={19} color="#e2e8f0" />
-                  </TouchableOpacity>
-                </View>
               )}
             </View>
 
-            {/* Row 2: Native Source Sections (aligned flush with Row 1!) */}
+            {/* Row 2: Native Source Sections + 1-tap Mobile Filters Pill */}
             {!isGlobalSearch && activeSource.sections && activeSource.sections.length > 0 && (
               <ScrollView
                 horizontal
@@ -1995,6 +2057,32 @@ function MainScreen() {
                 style={styles.sectionsScroll}
                 contentContainerStyle={styles.sectionsStripAligned}
               >
+                {!isWide && (
+                  <TouchableOpacity
+                    style={[
+                      styles.sectionChip,
+                      styles.mobileQuickFilterChip,
+                      (filtersOpen || activeFilterCount > 0) && styles.sectionChipActive,
+                    ]}
+                    onPress={() => setFiltersOpen((v) => !v)}
+                  >
+                    <View style={styles.chipIconRow}>
+                      <Ionicons
+                        name="options-outline"
+                        size={13}
+                        color={filtersOpen || activeFilterCount > 0 ? '#ffffff' : '#c4b5fd'}
+                      />
+                      <Text
+                        style={[
+                          styles.sectionChipText,
+                          (filtersOpen || activeFilterCount > 0) && styles.sectionChipTextActive,
+                        ]}
+                      >
+                        Filtros{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                )}
                 {activeSource.sections.map((sec) => {
                   const isCurrent =
                     activeFilterCount === 0 && result?.metadata.sourceUrl === sec.url;
@@ -2266,6 +2354,28 @@ function MainScreen() {
                 )}
               </View>
             )}
+
+            {/* Mobile 1-tap Filter Panel when opened without search bar */}
+            {!searchOpen && !isWide && (filtersOpen || activeFilterCount > 0) && (
+              <View style={styles.searchContainerAligned}>
+                <SearchFilterPanel
+                  visible={filtersOpen}
+                  loading={filterSchemaLoading}
+                  schema={filterSchema}
+                  values={catalogFilters}
+                  accentColor={activeSource.color}
+                  sourceName={activeSource.name}
+                  isGlobalMode={isGlobalSearch}
+                  onChange={handleFilterChange}
+                  onApply={() => {
+                    setFiltersOpen(false);
+                    void handleApplyCatalogFilters(catalogFilters);
+                  }}
+                  onClearAll={handleClearAllFilters}
+                  onClose={() => setFiltersOpen(false)}
+                />
+              </View>
+            )}
           </View>
         </View>
 
@@ -2279,9 +2389,7 @@ function MainScreen() {
             >
               {visibleContinueWatching.map((cw) => {
                 const ratio = Math.min(1, Math.max(0.05, cw.position / cw.duration));
-                const thumbUri = cw.thumbnail
-                  ? buildProxyUrl(backendUrl, cw.thumbnail, cw.url, accessPin)
-                  : undefined;
+                const thumbSource = buildImageSource(backendUrl, cw.thumbnail, cw.url, accessPin);
                 return (
                   <TouchableOpacity
                     key={cw.url}
@@ -2296,9 +2404,9 @@ function MainScreen() {
                     activeOpacity={0.85}
                   >
                     <View style={styles.cwThumbWrap}>
-                      {thumbUri ? (
+                      {thumbSource ? (
                         <Image
-                          source={{ uri: thumbUri }}
+                          source={thumbSource}
                           style={styles.cwImg}
                           resizeMode="cover"
                         />
@@ -2337,8 +2445,17 @@ function MainScreen() {
           <View style={styles.errorBox}>
             <Ionicons name="alert-circle-outline" size={18} color="#fca5a5" />
             <Text style={styles.errorText}>{error}</Text>
-            <TouchableOpacity onPress={() => setSettingsVisible(true)}>
-              <Text style={styles.errorAction}>Configurar</Text>
+            <TouchableOpacity
+              onPress={() =>
+                isStandalone
+                  ? void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
+                      silentHistory: true,
+                      refresh: true,
+                    })
+                  : setSettingsVisible(true)
+              }
+            >
+              <Text style={styles.errorAction}>{isStandalone ? 'Reintentar' : 'Configurar'}</Text>
             </TouchableOpacity>
           </View>
         )}
@@ -2460,7 +2577,9 @@ function MainScreen() {
                 <Text style={styles.mutedText}>
                   {activeFilterCount > 0
                     ? 'No hubo resultados con esa combinación de filtros. Prueba quitar alguno.'
-                    : `Sin resultados. Verifica que el backend esté corriendo en ${backendUrl}.`}
+                    : isStandalone
+                      ? 'Sin resultados por ahora. Revisa tu conexión a internet e intenta recargar.'
+                      : `Sin resultados. Verifica que el backend esté corriendo en ${backendUrl}.`}
                 </Text>
                 {activeFilterCount > 0 ? (
                   <TouchableOpacity
@@ -2468,6 +2587,18 @@ function MainScreen() {
                     onPress={handleClearAllFilters}
                   >
                     <Text style={styles.primaryPillBtnText}>Limpiar filtros</Text>
+                  </TouchableOpacity>
+                ) : isStandalone ? (
+                  <TouchableOpacity
+                    style={styles.primaryPillBtn}
+                    onPress={() =>
+                      void loadUrl(result?.metadata.sourceUrl || activeSource.url, {
+                        silentHistory: true,
+                        refresh: true,
+                      })
+                    }
+                  >
+                    <Text style={styles.primaryPillBtnText}>Reintentar</Text>
                   </TouchableOpacity>
                 ) : (
                   <TouchableOpacity
@@ -2499,13 +2630,19 @@ function MainScreen() {
   const renderDetailView = () => {
     if (!result) return null;
     const posterRaw = result.metadata.poster || result.images[0]?.url;
-    const posterUri = posterRaw
-      ? buildProxyUrl(backendUrl, posterRaw, result.metadata.sourceUrl, accessPin)
-      : undefined;
+    const posterSource = buildImageSource(
+      backendUrl,
+      posterRaw,
+      result.metadata.sourceUrl,
+      accessPin,
+    );
     const backdropRaw = result.metadata.backdrop || posterRaw;
-    const backdropUri = backdropRaw
-      ? buildProxyUrl(backendUrl, backdropRaw, result.metadata.sourceUrl, accessPin)
-      : undefined;
+    const backdropSource = buildImageSource(
+      backendUrl,
+      backdropRaw,
+      result.metadata.sourceUrl,
+      accessPin,
+    );
 
     const allPages = result.pages ?? [];
     const relatedList = result.related ?? [];
@@ -2524,9 +2661,9 @@ function MainScreen() {
       >
         {/* Blurred Backdrop Hero */}
         <View style={styles.heroContainer}>
-          {backdropUri ? (
+          {backdropSource ? (
             <Image
-              source={{ uri: backdropUri }}
+              source={backdropSource}
               style={styles.heroBackdrop}
               blurRadius={result.metadata.backdrop ? 6 : 16}
               resizeMode="cover"
@@ -2553,9 +2690,9 @@ function MainScreen() {
           </View>
 
           <View style={styles.heroInfoRow}>
-            {posterUri ? (
+            {posterSource ? (
               <Image
-                source={{ uri: posterUri }}
+                source={posterSource}
                 style={styles.detailPoster}
                 resizeMode="cover"
               />
@@ -2897,9 +3034,12 @@ function MainScreen() {
               contentContainerStyle={styles.relatedRow}
             >
               {relatedList.map((rel) => {
-                const relThumb = rel.thumbnail
-                  ? buildProxyUrl(backendUrl, rel.thumbnail, result.metadata.sourceUrl, accessPin)
-                  : undefined;
+                const relSource = buildImageSource(
+                  backendUrl,
+                  rel.thumbnail,
+                  result.metadata.sourceUrl,
+                  accessPin,
+                );
                 return (
                   <TouchableOpacity
                     key={rel.id}
@@ -2907,9 +3047,9 @@ function MainScreen() {
                     onPress={() => void openInfoForLink(rel)}
                     activeOpacity={0.85}
                   >
-                    {relThumb ? (
+                    {relSource ? (
                       <Image
-                        source={{ uri: relThumb }}
+                        source={relSource}
                         style={styles.relatedPoster}
                         resizeMode="cover"
                       />
@@ -3044,9 +3184,12 @@ function MainScreen() {
             >
               {item.type === 'image' ? (
                 <Image
-                  source={{
-                    uri: buildProxyUrl(backendUrl, item.url, result.metadata.sourceUrl, accessPin),
-                  }}
+                  source={buildImageSource(
+                    backendUrl,
+                    item.url,
+                    result.metadata.sourceUrl,
+                    accessPin,
+                  )}
                   style={styles.genericThumb}
                 />
               ) : (
@@ -3166,11 +3309,9 @@ function MainScreen() {
       : null;
 
     if (selectedGroup) {
-      const posterUri = selectedGroup.thumbnailUri
-        ? selectedGroup.thumbnailUri
-        : selectedGroup.remoteThumbnail
-          ? buildProxyUrl(backendUrl, selectedGroup.remoteThumbnail, undefined, accessPin)
-          : undefined;
+      const posterSource = selectedGroup.thumbnailUri
+        ? { uri: selectedGroup.thumbnailUri }
+        : buildImageSource(backendUrl, selectedGroup.remoteThumbnail, undefined, accessPin);
       const nextToPlay =
         selectedGroup.episodes.find((ep) => !watchedUrls.includes(ep.episodeUrl)) ??
         selectedGroup.episodes[0];
@@ -3200,8 +3341,8 @@ function MainScreen() {
           </View>
 
           <View style={styles.dlAnimeBanner}>
-            {posterUri ? (
-              <Image source={{ uri: posterUri }} style={styles.dlBannerPoster} resizeMode="cover" />
+            {posterSource ? (
+              <Image source={posterSource} style={styles.dlBannerPoster} resizeMode="cover" />
             ) : (
               <View style={[styles.dlBannerPoster, styles.posterPlaceholder]}>
                 <Ionicons name="film-outline" size={28} color="#71717a" />
@@ -3366,11 +3507,9 @@ function MainScreen() {
               CLASIFICADOS POR ANIME ({groupedDownloads.length})
             </Text>
             {groupedDownloads.map((group) => {
-              const posterUri = group.thumbnailUri
-                ? group.thumbnailUri
-                : group.remoteThumbnail
-                  ? buildProxyUrl(backendUrl, group.remoteThumbnail, undefined, accessPin)
-                  : undefined;
+              const posterSource = group.thumbnailUri
+                ? { uri: group.thumbnailUri }
+                : buildImageSource(backendUrl, group.remoteThumbnail, undefined, accessPin);
               return (
                 <TouchableOpacity
                   key={group.animeKey}
@@ -3378,9 +3517,9 @@ function MainScreen() {
                   onPress={() => setSelectedDownloadAnimeKey(group.animeKey)}
                   activeOpacity={0.82}
                 >
-                  {posterUri ? (
+                  {posterSource ? (
                     <Image
-                      source={{ uri: posterUri }}
+                      source={posterSource}
                       style={styles.dlAnimePoster}
                       resizeMode="cover"
                     />
@@ -3519,9 +3658,7 @@ function MainScreen() {
           columnWrapperStyle={styles.gridRow}
           contentContainerStyle={[styles.gridContainer, isWide && styles.wideContainer]}
           renderItem={({ item }) => {
-            const thumbUri = item.thumbnail
-              ? buildProxyUrl(backendUrl, item.thumbnail, item.url, accessPin)
-              : undefined;
+            const thumbSource = buildImageSource(backendUrl, item.thumbnail, item.url, accessPin);
             return (
               <TouchableOpacity
                 style={[styles.posterCard, { flex: 1 / gridColumns }]}
@@ -3535,9 +3672,9 @@ function MainScreen() {
                 activeOpacity={0.85}
               >
                 <View style={styles.posterMediaWrap}>
-                  {thumbUri ? (
+                  {thumbSource ? (
                     <Image
-                      source={{ uri: thumbUri }}
+                      source={thumbSource}
                       style={styles.posterImg}
                       resizeMode="cover"
                     />
@@ -3759,6 +3896,28 @@ function MainScreen() {
               <Text style={styles.actionText}>
                 {isActionTargetFav ? 'Quitar de Favoritos' : 'Añadir a Favoritos'}
               </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.actionRow}
+              onPress={() => {
+                if (!actionTarget) return;
+                const target = actionTarget;
+                setActionTarget(null);
+                if (Platform.OS === 'web') {
+                  void Clipboard.setStringAsync(target.url).then(() =>
+                    showDownloadToast('Enlace copiado al portapapeles'),
+                  );
+                } else {
+                  void Share.share({
+                    title: target.title,
+                    message: `${target.title}\n${target.url}`,
+                    url: target.url,
+                  }).catch(() => {});
+                }
+              }}
+            >
+              <Ionicons name="share-social-outline" size={20} color="#f1f5f9" />
+              <Text style={styles.actionText}>Compartir enlace</Text>
             </TouchableOpacity>
           </View>
         </TouchableOpacity>
@@ -5635,5 +5794,52 @@ const styles = StyleSheet.create({
     color: '#cbd5e1',
     fontSize: 13,
     textAlign: 'right',
+  },
+  // Mobile Compact Brand Bar & Quick Filter Chip
+  mobileBrandBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingBottom: 2,
+  },
+  mobileBrandLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+  },
+  mobileBrandName: {
+    color: '#f8fafc',
+    fontSize: 16,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+  },
+  mobileStatusPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(99, 102, 241, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(129, 140, 248, 0.3)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  mobileStatusPillDirect: {
+    backgroundColor: 'rgba(16, 185, 129, 0.14)',
+    borderColor: 'rgba(52, 211, 153, 0.34)',
+  },
+  mobileStatusText: {
+    color: '#c7d2fe',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  mobileStatusTextDirect: {
+    color: '#6ee7b7',
+  },
+  mobileQuickFilterChip: {
+    borderColor: 'rgba(129, 140, 248, 0.4)',
+    backgroundColor: 'rgba(99, 102, 241, 0.16)',
   },
 });

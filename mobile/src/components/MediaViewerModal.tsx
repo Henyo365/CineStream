@@ -32,7 +32,14 @@ import {
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
-import { buildProxyUrl, resolveVideoUrl, type SubtitleOption } from '../services/api';
+import {
+  buildDirectMediaHeaders,
+  buildImageSource,
+  buildProxyUrl,
+  isStandaloneBackend,
+  resolveVideoUrl,
+  type SubtitleOption,
+} from '../services/api';
 import { loadPlaybackProgress, savePlaybackProgress } from '../services/storage';
 import type { MediaItem } from '../types';
 import { parseVttCues, type SubtitleCue } from '../utils/vtt';
@@ -266,6 +273,7 @@ function buildHlsPlayerHtml(
 
 function CustomNativePlayer({
   uri,
+  headers,
   isHls,
   backendUrl,
   accessPin,
@@ -288,6 +296,7 @@ function CustomNativePlayer({
   onClose,
 }: {
   uri: string;
+  headers?: Record<string, string>;
   isHls: boolean;
   backendUrl: string;
   accessPin?: string;
@@ -342,6 +351,14 @@ function CustomNativePlayer({
   const [videoTracks, setVideoTracks] = useState<VideoTrack[]>([]);
   const [nextCountdown, setNextCountdown] = useState<number | null>(null);
 
+  // Sleep Timer state
+  const [sleepModalOpen, setSleepModalOpen] = useState(false);
+  const [sleepMode, setSleepMode] = useState<'off' | 'end' | 'timer'>('off');
+  const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
+  const [sleepRemainingMin, setSleepRemainingMin] = useState(0);
+  const sleepModeRef = useRef<'off' | 'end' | 'timer'>('off');
+  sleepModeRef.current = sleepMode;
+
   const restoredRef = useRef(false);
   const watchedMarkedRef = useRef(false);
   const autoPickedAudioRef = useRef(false);
@@ -369,7 +386,7 @@ function CustomNativePlayer({
       clearTimeout(hideTimerRef.current);
       hideTimerRef.current = null;
     }
-    if (isPlaying && !tracksModalOpen && scrubRatio === null) {
+    if (isPlaying && !tracksModalOpen && !sleepModalOpen && scrubRatio === null) {
       hideTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
       }, 3500);
@@ -377,13 +394,17 @@ function CustomNativePlayer({
   };
 
   // Memoize source so 1s timeUpdate renders never cause expo-video to reload!
-  const videoSource = useMemo(
-    () => ({
+  const headersKey = headers ? JSON.stringify(headers) : '';
+  const videoSource = useMemo(() => {
+    const parsedHeaders = headersKey
+      ? (JSON.parse(headersKey) as Record<string, string>)
+      : undefined;
+    return {
       uri,
+      ...(parsedHeaders ? { headers: parsedHeaders } : {}),
       contentType: isHls ? ('hls' as const) : ('progressive' as const),
-    }),
-    [uri, isHls],
-  );
+    };
+  }, [uri, isHls, headersKey]);
 
   const player = useVideoPlayer(videoSource, (p) => {
     p.loop = false;
@@ -495,10 +516,43 @@ function CustomNativePlayer({
         onWatchedRef.current?.(episodeKey);
       }
     }
+    if (sleepModeRef.current === 'end') {
+      userPausedRef.current = true;
+      player.pause();
+      setSleepMode('off');
+      setSleepEndsAt(null);
+      setSleepRemainingMin(0);
+      setControlsVisible(true);
+      return;
+    }
     if (hasNext) {
       setNextCountdown(5);
     }
   });
+
+  // Sleep Timer countdown
+  useEffect(() => {
+    if (sleepMode !== 'timer' || !sleepEndsAt) {
+      setSleepRemainingMin(0);
+      return;
+    }
+    const check = () => {
+      const diffMs = sleepEndsAt - Date.now();
+      if (diffMs <= 0) {
+        userPausedRef.current = true;
+        player.pause();
+        setSleepMode('off');
+        setSleepEndsAt(null);
+        setSleepRemainingMin(0);
+        setControlsVisible(true);
+        return;
+      }
+      setSleepRemainingMin(Math.max(1, Math.ceil(diffMs / 60_000)));
+    };
+    check();
+    const interval = setInterval(check, 5_000);
+    return () => clearInterval(interval);
+  }, [sleepMode, sleepEndsAt, player]);
 
   useEffect(() => {
     if (nextCountdown === null) return;
@@ -608,8 +662,14 @@ function CustomNativePlayer({
       return;
     }
     let cancelled = false;
-    const proxiedSub = buildProxyUrl(backendUrl, selectedExtSubUrl, referer, accessPin);
-    void fetch(proxiedSub)
+    const standalone = isStandaloneBackend(backendUrl);
+    const subUrl = standalone
+      ? selectedExtSubUrl
+      : buildProxyUrl(backendUrl, selectedExtSubUrl, referer, accessPin);
+    const subInit = standalone
+      ? { headers: buildDirectMediaHeaders(selectedExtSubUrl, referer) }
+      : undefined;
+    void fetch(subUrl, subInit)
       .then((r) => r.text())
       .then((txt) => {
         if (!cancelled) setExtCues(parseVttCues(txt));
@@ -623,7 +683,7 @@ function CustomNativePlayer({
   }, [selectedExtSubUrl, backendUrl, referer, accessPin]);
 
   useEffect(() => {
-    if (controlsVisible && isPlaying && !tracksModalOpen && scrubRatio === null) {
+    if (controlsVisible && isPlaying && !tracksModalOpen && !sleepModalOpen && scrubRatio === null) {
       resetHideTimer();
     } else if (hideTimerRef.current) {
       clearTimeout(hideTimerRef.current);
@@ -632,7 +692,7 @@ function CustomNativePlayer({
     return () => {
       if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
     };
-  }, [controlsVisible, isPlaying, tracksModalOpen, scrubRatio]);
+  }, [controlsVisible, isPlaying, tracksModalOpen, sleepModalOpen, scrubRatio]);
 
   useEffect(() => {
     if (status === 'error') {
@@ -1014,6 +1074,25 @@ function CustomNativePlayer({
               <Ionicons name="lock-open-outline" size={19} color="#ffffff" />
             </TouchableOpacity>
             <TouchableOpacity
+              onPress={() => setSleepModalOpen(true)}
+              style={
+                sleepMode !== 'off'
+                  ? [styles.playerPillBtn, { backgroundColor: 'rgba(245, 158, 11, 0.25)' }]
+                  : styles.playerIconBtn
+              }
+            >
+              <Ionicons
+                name={sleepMode !== 'off' ? 'moon' : 'moon-outline'}
+                size={sleepMode !== 'off' ? 14 : 19}
+                color={sleepMode !== 'off' ? '#fbbf24' : '#ffffff'}
+              />
+              {sleepMode !== 'off' && (
+                <Text style={[styles.playerPillText, { color: '#fde68a' }]}>
+                  {sleepMode === 'end' ? 'Fin ep.' : `${sleepRemainingMin}m`}
+                </Text>
+              )}
+            </TouchableOpacity>
+            <TouchableOpacity
               onPress={() => {
                 setTracksTab('audio');
                 setTracksModalOpen(true);
@@ -1358,6 +1437,71 @@ function CustomNativePlayer({
           </View>
         </TouchableOpacity>
       )}
+
+      {/* Sleep Timer Picker Overlay */}
+      {sleepModalOpen && (
+        <TouchableOpacity
+          style={styles.serverOverlayBackdrop}
+          activeOpacity={1}
+          onPress={() => setSleepModalOpen(false)}
+        >
+          <View style={styles.serverOverlayCard}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+              <Ionicons name="moon" size={18} color="#fbbf24" />
+              <Text style={[styles.serverOverlayTitle, { marginBottom: 0 }]}>
+                Temporizador de sueño
+              </Text>
+            </View>
+            {(
+              [
+                { id: 'off', label: 'Desactivado', minutes: 0 },
+                { id: '15', label: '15 minutos', minutes: 15 },
+                { id: '30', label: '30 minutos', minutes: 30 },
+                { id: '45', label: '45 minutos', minutes: 45 },
+                { id: '60', label: '60 minutos', minutes: 60 },
+                { id: 'end', label: 'Al terminar el episodio', minutes: -1 },
+              ] as const
+            ).map((opt) => {
+              const active =
+                (opt.id === 'off' && sleepMode === 'off') ||
+                (opt.id === 'end' && sleepMode === 'end') ||
+                (sleepMode === 'timer' &&
+                  opt.minutes > 0 &&
+                  Math.abs(sleepRemainingMin - opt.minutes) <= 1 &&
+                  sleepEndsAt !== null);
+              return (
+                <TouchableOpacity
+                  key={opt.id}
+                  style={[styles.serverOverlayRow, active && styles.serverOverlayRowActive]}
+                  onPress={() => {
+                    if (opt.id === 'off') {
+                      setSleepMode('off');
+                      setSleepEndsAt(null);
+                      setSleepRemainingMin(0);
+                    } else if (opt.id === 'end') {
+                      setSleepMode('end');
+                      setSleepEndsAt(null);
+                      setSleepRemainingMin(0);
+                    } else {
+                      setSleepMode('timer');
+                      setSleepEndsAt(Date.now() + opt.minutes * 60_000);
+                      setSleepRemainingMin(opt.minutes);
+                    }
+                    setSleepModalOpen(false);
+                  }}
+                >
+                  <Ionicons
+                    name={active ? 'checkmark-circle' : 'time-outline'}
+                    size={18}
+                    color={active ? '#fbbf24' : '#e2e8f0'}
+                  />
+                  <Text style={styles.serverOverlayText}>{opt.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }
@@ -1498,6 +1642,11 @@ export function MediaViewerModal({
   const activeUrl = resolvedUrl || item.url;
   const activeReferer = resolvedReferer ?? referer;
   const isLocalFile = activeUrl.startsWith('file://');
+  const standalone = isStandaloneBackend(backendUrl);
+  const directHeaders =
+    !isLocalFile && (resolvedDirectPlay || standalone)
+      ? buildDirectMediaHeaders(activeUrl, activeReferer)
+      : undefined;
   const proxiedUrl = isLocalFile
     ? activeUrl
     : buildProxyUrl(backendUrl, activeUrl, activeReferer, accessPin);
@@ -1518,6 +1667,9 @@ export function MediaViewerModal({
       const destFile = new File(Paths.cache, `youanime_${item.id}.${ext}`);
       const downloaded = await File.downloadFileAsync(proxiedUrl, destFile, {
         idempotent: true,
+        ...(standalone && !isLocalFile
+          ? { headers: buildDirectMediaHeaders(activeUrl, activeReferer) }
+          : {}),
       });
 
       if (await Sharing.isAvailableAsync()) {
@@ -1615,13 +1767,13 @@ export function MediaViewerModal({
           forceWebView && isHls
             ? {
                 html: buildHlsPlayerHtml(
-                  proxiedUrl,
+                  standalone ? activeUrl : proxiedUrl,
                   resolvedSubtitles,
-                  backendUrl,
+                  standalone ? undefined : backendUrl,
                   activeReferer,
                   accessPin,
                 ),
-                baseUrl: backendUrl,
+                baseUrl: standalone ? activeReferer || 'https://jkanime.net/' : backendUrl,
               }
             : {
                 uri: activeUrl,
@@ -1704,7 +1856,8 @@ export function MediaViewerModal({
       return (
         <CustomNativePlayer
           key={`${item.id}-${recoveryNonce}`}
-          uri={resolvedDirectPlay ? activeUrl : proxiedUrl}
+          uri={resolvedDirectPlay || standalone ? activeUrl : proxiedUrl}
+          headers={directHeaders}
           isHls={isHls}
           backendUrl={backendUrl}
           accessPin={accessPin}
@@ -1745,7 +1898,11 @@ export function MediaViewerModal({
       return (
         <View style={styles.imageWrapper}>
           <Image
-            source={{ uri: proxiedUrl }}
+            source={
+              buildImageSource(backendUrl, item.url, activeReferer, accessPin) ?? {
+                uri: proxiedUrl,
+              }
+            }
             style={styles.image}
             resizeMode="contain"
           />

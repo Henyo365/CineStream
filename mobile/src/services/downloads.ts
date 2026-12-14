@@ -9,11 +9,13 @@ import type {
 } from '../types';
 import {
   buildDirectDownloadUrl,
+  buildDirectMediaHeaders,
   buildDownloadJobFileUrl,
   buildProxyUrl,
   cancelDownloadJob,
   extractMediaFromUrl,
   getDownloadJobStatus,
+  isStandaloneBackend,
   resolveVideoBatch,
   resolveVideoUrl,
   startDownloadJob,
@@ -371,6 +373,7 @@ export async function downloadEpisodeMedia(
   }
 
   let lastError = 'No se pudo completar la descarga.';
+  const standaloneMode = isStandaloneBackend(backendUrl);
 
   for (const cand of orderedCandidates) {
     if (signal?.aborted) throw new Error('Descarga cancelada');
@@ -378,9 +381,18 @@ export async function downloadEpisodeMedia(
 
     try {
       let finalDownloadUrl: string;
+      let downloadHeaders: Record<string, string> | undefined;
       const hls = isHlsStream(cand);
 
-      if (!hls) {
+      if (standaloneMode) {
+        if (hls) {
+          lastError =
+            'Los servidores HLS (.m3u8) requieren conversión MP4 en un servidor opcional con ffmpeg. Probando otro servidor MP4 directo...';
+          continue;
+        }
+        finalDownloadUrl = cand.streamUrl;
+        downloadHeaders = buildDirectMediaHeaders(cand.streamUrl, cand.referer || episodeUrl);
+      } else if (!hls) {
         finalDownloadUrl = buildDirectDownloadUrl(
           backendUrl,
           cand.streamUrl,
@@ -445,6 +457,7 @@ export async function downloadEpisodeMedia(
       const downloadedFile = await File.downloadFileAsync(finalDownloadUrl, destFile, {
         idempotent: true,
         signal,
+        headers: downloadHeaders,
         onProgress: ({ bytesWritten, totalBytes }) => {
           const pct =
             totalBytes > 0
@@ -470,14 +483,15 @@ export async function downloadEpisodeMedia(
         localThumbUri = thumbFile.uri;
       } else if (animeThumbnail) {
         try {
-          const proxiedPoster = buildProxyUrl(
-            backendUrl,
-            animeThumbnail,
-            animeUrl || episodeUrl,
-            accessPin,
-          );
-          const savedThumb = await File.downloadFileAsync(proxiedPoster, thumbFile, {
+          const thumbUrl = standaloneMode
+            ? animeThumbnail
+            : buildProxyUrl(backendUrl, animeThumbnail, animeUrl || episodeUrl, accessPin);
+          const thumbHeaders = standaloneMode
+            ? buildDirectMediaHeaders(animeThumbnail, animeUrl || episodeUrl)
+            : undefined;
+          const savedThumb = await File.downloadFileAsync(thumbUrl, thumbFile, {
             idempotent: true,
+            headers: thumbHeaders,
           });
           if (savedThumb.exists && savedThumb.size > 500) {
             localThumbUri = savedThumb.uri;
